@@ -7,7 +7,7 @@ everything a developer needs to contribute to the project.
 
 ## Prerequisites
 
-- **Rust toolchain** -- `rustup` with stable Rust 1.70+. Install from
+- **Rust toolchain** -- `rustup` with a current stable Rust toolchain. Install from
   https://rustup.rs
 - **Docker Desktop** (macOS) or Docker Engine 20.10+ (Linux) -- required for
   building the Linux binary and for the self-contained e2e test container
@@ -68,7 +68,9 @@ When iterating, the typical order is:
 3. Note: step 2 overwrites `target/release/dbr` with a Linux binary. If you
    need the host binary again, repeat step 1.
 
-The `scripts/dev-test.sh` script handles this automatically.
+`scripts/dev-test.sh` keeps the Linux build under `target/linux-release` so its
+host binary is not overwritten. The standalone Docker command above still
+writes to `target/release`.
 
 ---
 
@@ -86,9 +88,9 @@ The `scripts/dev-test.sh` script handles this automatically.
 
 This generates an auth token at `~/.config/dbr/auth-token` on first run.
 
-The host daemon binds two ports on loopback:
-- Control channel: `127.0.0.1:19285`
-- Data channel: `127.0.0.1:19286`
+The host daemon binds control port `19285` and data port `19286` to
+`0.0.0.0` when Docker is detected, or `127.0.0.1` otherwise. Forwarded
+service ports always bind to loopback.
 
 ### Deploying to a container
 
@@ -161,10 +163,13 @@ cleanup trap, even on failure or `Ctrl-C`.
 7. **Port forwarding tests** -- Starts a TCP listener in the container, waits
    for port detection, verifies the port appears in status, tests data transfer
    through the forwarded port, stops the listener, verifies the port disappears
-8. **Browser opening tests** -- Tests the `dbr open` command from inside the
+8. **Socket forwarding tests** -- Checks socket discovery, mirror connection,
+   data transfer, and removal
+9. **Browser opening tests** -- Tests the `dbr open` command from inside the
    container (valid and invalid URLs)
-9. **Idempotency tests** -- Verifies `dbr ensure` can be called multiple times
-10. **Cleanup** -- Kills all daemons, tears down the test container via
+10. **Idempotency tests** -- Verifies `dbr ensure` can be called multiple times
+11. **Authentication tests** -- Verifies rejection of a mismatched token
+12. **Cleanup** -- Kills all daemons, tears down the test container via
    `docker compose down`, reports pass/fail summary
 
 ### Flags
@@ -532,8 +537,8 @@ Tag the commit and push. The `release.yml` workflow triggers automatically on
 `v*` tags:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
 The workflow builds four binaries:
@@ -563,17 +568,17 @@ architecture from the GitHub Release at install time.
 
 ### How the feature version works
 
-The feature has its own version in `features/dbr/devcontainer-feature.json` (e.g.,
-`1.0.0`), which is independent of the binary version (e.g., `v0.1.0`). The
+The feature has its own version in `features/dbr/devcontainer-feature.json` (currently
+`0.3.1`), which is independent of the binary version (currently `v0.5.1`). The
 feature version controls the OCI artifact tag:
 
 ```jsonc
-// Uses feature version 1.x, installs the latest binary release
-"ghcr.io/bradleybeddoes/devcontainer-bridge/dbr:1": {}
+// Uses feature version 0.x, installs the latest binary release
+"ghcr.io/bradleybeddoes/devcontainer-bridge/dbr:0": {}
 
 // Pins a specific binary version
-"ghcr.io/bradleybeddoes/devcontainer-bridge/dbr:1": {
-  "version": "v0.1.0"
+"ghcr.io/bradleybeddoes/devcontainer-bridge/dbr:0": {
+  "version": "v0.5.1"
 }
 ```
 
@@ -596,13 +601,10 @@ After both workflows complete:
 
 ```bash
 # Verify the GitHub Release has the expected artifacts
-gh release view v0.1.0
+gh release view vX.Y.Z
 
-# Verify the feature is available on GHCR
-docker run --rm ghcr.io/bradleybeddoes/devcontainer-bridge/dbr:1 cat /devcontainer-feature.json
-
-# Test in a real devcontainer by adding the feature to devcontainer.json
-# and rebuilding the container
+# Test in a real devcontainer by adding the feature to devcontainer.json,
+# rebuilding the container, and checking dbr --version inside it
 ```
 
 ### GitHub repository settings
@@ -614,3 +616,5 @@ permission for `GITHUB_TOKEN`. For private repositories, ensure:
    **Read and write permissions**
 2. The GHCR package visibility matches your needs (private by default for
    private repos)
+
+Documentation update written by Codex; exact model unavailable.

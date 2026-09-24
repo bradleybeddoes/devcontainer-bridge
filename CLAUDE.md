@@ -24,7 +24,7 @@ All TCP connections are initiated **container to host** (reverse connection mode
 | Channel | Default port | Default bind | Purpose |
 |---------|-------------|-------------|---------|
 | Control | `19285` | auto-detected | JSON-line protocol for registration, Forward/Unforward, SocketForward/SocketUnforward/SocketConnectRequest, OpenUrl, Ping/Pong, ListRequest/ListResponse |
-| Data | `19286` | auto-detected | Reverse data connections from containers for TCP and Unix socket proxying |
+| Data | `19286` | auto-detected | Reverse TCP and Unix socket data connections, plus authenticated clipboard reads |
 
 Control and data ports use auto-detected bind addresses: `0.0.0.0` if Docker is running (so containers can reach the host via Docker Desktop's gateway IP), `127.0.0.1` otherwise. Configurable with `--bind-addr` or `--no-docker-detect`.
 
@@ -74,7 +74,7 @@ src/
   protocol.rs           All JSON-line message types (Register, Forward, ConnectRequest, SocketForward, SocketUnforward, SocketConnectRequest, OpenUrl, ClipboardRead/ClipboardBatchReady/ClipboardReady, Ping/Pong, etc.)
   control.rs            TCP JSON-line framing (read_message/write_message), ControlListener, ControlConnection, connect()
   config.rs             Config struct, TOML file loading (~/.config/dbr/config.toml), env var layering (DCBRIDGE_HOST, DCBRIDGE_HOST_PORT), [socket_forwarding] section
-  auth.rs               Token generation (64-char hex), persistence (~/.config/dbr/auth-token, 0600 perms), resolution (CLI flag > env var > file)
+  auth.rs               Token generation (64-char hex), persistence (~/.config/dbr/auth-token, 0600 perms), explicit CLI token/file then environment then default-file resolution
   clipboard_capture.rs  Host-side PNG/JPEG capture: macOS JXA pasteboard helper (multi-file Finder selections, TIFF->PNG), Linux wl-paste/xclip, bounded subprocess output
   clipboard_client.rs   `dbr paste` client: receives one or many images, saves them 0600 into one 0700 transfer directory, optional tmux path insertion
   lib.rs                Crate root — re-exports auth, clipboard_capture, clipboard_client, config, container, control, host, protocol modules
@@ -82,13 +82,13 @@ src/
   container/
     mod.rs              Container daemon main loop: host resolution, Register (with auth_token), scan/Forward/Unforward cycle, reconnection with exponential backoff, SIGTERM handling
     scanner.rs          /proc/net/tcp + /proc/net/tcp6 parser (hex port extraction, LISTEN state filtering, inode-to-process resolution)
-    filter.rs           Port filtering: --exclude-ports, --include-ports, process-name regex (implemented, no CLI flag wired), forwardPorts from devcontainer.json
+    filter.rs           Port filtering: --exclude-ports, include_ports from config, process-name regex and devcontainer.json parsing (implemented, not wired into daemon CLI)
     browser.rs          `dbr open` client: validates URL (http/https, 2048 char cap), connects to host, sends OpenUrl, waits for OpenUrlAck
     data.rs             Reverse data connection handler: on ConnectRequest, connects to local port + opens data connection to host + sends ConnectReady + bridges bidirectionally
     socket.rs           Mirror socket creation/cleanup, UnixListener accept loop, SocketConnectRequest dispatch + reverse data bridge for socket connections
 
   host/
-    mod.rs              Host daemon main loop: control listener, data listener, container state management, Forward/Unforward/OpenUrl/SocketForward/SocketUnforward/SocketConnectRequest handling, heartbeat/keepalive (30s Ping, 3 missed Pongs = disconnect), connection draining, multi-container port conflict resolution, exit-on-idle, auth token validation
+    mod.rs              Host daemon main loop: control listener, data listener, container state management, Forward/Unforward/OpenUrl/SocketForward/SocketUnforward/SocketConnectRequest handling, heartbeat/keepalive (30s Ping, disconnect when unanswered count exceeds 3), connection draining, multi-container port conflict resolution, exit-on-idle, auth token validation
     listener.rs         Per-port TCP listener: binds [::1] with 127.0.0.1 fallback, accepts client connections, shutdown via watch channel
     proxy.rs            PendingConnections map (conn_id -> oneshot<TcpStream>), register/resolve/cancel pending, bridge_connection with 10s timeout, bidirectional copy
     browser.rs          BrowserOpener: URL validation, localhost port rewriting (container port -> host port), rate limiting (5/sec), open via `open` (macOS) / `xdg-open` (Linux)
@@ -133,7 +133,7 @@ tests/
 | `--auth-token <TOKEN>` | `container-daemon`, `open`, `status`, `forward`, `unforward` | Provide auth token directly |
 | `--auth-token-file <PATH>` | `container-daemon`, `open`, `status`, `forward`, `unforward` | Read auth token from file |
 
-Token resolution order: `--auth-token` flag > `DCBRIDGE_AUTH_TOKEN` env var > `--auth-token-file` flag > default file (`~/.config/dbr/auth-token`).
+Token resolution order: `--auth-token` flag > `--auth-token-file` flag > `DCBRIDGE_AUTH_TOKEN` env var > `DCBRIDGE_AUTH_TOKEN_FILE` env var > default file (`~/.config/dbr/auth-token`). The container daemon also checks `/run/secrets/dbr-auth-token` before the default file.
 
 ### Socket forwarding TOML section
 
@@ -142,7 +142,7 @@ In `~/.config/dbr/config.toml`:
 ```toml
 [socket_forwarding]
 watch_paths = ["/tmp/*.sock", "/run/user/1000/**/*.sock"]  # Glob patterns for socket discovery
-scan_interval_ms = 5000           # How often to scan in milliseconds (default: 5000)
+scan_interval_ms = 5000           # How often to scan in milliseconds (default: 2000)
 max_socket_forwards = 16          # Maximum number of sockets to forward (default: 16)
 container_path_prefix = "/tmp"    # Base directory for mirror sockets in containers
 ```
@@ -267,11 +267,11 @@ See [docs/development.md](docs/development.md) for the full development guide.
 - `container/socket.rs` creates mirror sockets and bridges connections back to the host
 - To add new socket types or modify discovery, edit `socket_scanner.rs` watch patterns and `config.rs` socket forwarding fields
 
-### Adding new host-side actions (e.g., clipboard, notifications)
-- Add a new message type (e.g., `CopyToClipboard`)
-- Handle in `host/mod.rs` `handle_container_messages()` match arm
-- Implement the host action (similar pattern to `host/browser.rs`)
-- Validate/sanitize input on the host side
+### Adding new host-side actions (e.g., notifications)
+- Add a new message type and its authentication requirements
+- Handle it in the appropriate host control or data connection path
+- Implement the host action (see `host/browser.rs` for URL opens and `host/clipboard.rs` for authenticated clipboard reads)
+- Validate input and bound resource use on the host side
 
 ---
 
@@ -293,7 +293,7 @@ These MUST be maintained in all changes:
 12. **No symlink following in scanner** — Socket scanner uses `lstat` (`symlink_metadata`), never follows symlinks.
 13. **Socket path length limit** — 108 characters maximum (Unix `sun_path` limit).
 14. **Mirror socket permissions** — Container mirror sockets created with mode 0600.
-15. **Max socket forwards** — Default 16 per scanner (configurable via `max_sockets`).
+15. **Max socket forwards** — Default 16 per scanner (configurable via `max_socket_forwards`).
 
 ---
 
@@ -321,7 +321,7 @@ These MUST be maintained in all changes:
 ### E2E tests (`tests/e2e/` + `scripts/dev-test.sh`)
 - Self-contained: spins up a minimal Alpine container via `docker compose`, no external devcontainers needed
 - Container definition: `tests/e2e/Dockerfile` (Alpine 3.21 + python3 + bash) and `tests/e2e/docker-compose.yml` (project `dbr-e2e`, service `dbr-test-app`)
-- Tests the full pipeline: build → deploy → host daemon → container daemon registration → port scan detection → TCP forwarding + data transfer → browser URL opening → idempotency → cleanup
+- Tests the full pipeline: build → deploy → authenticated registration → TCP forwarding + data transfer → Unix socket forwarding → browser URL opening → idempotency → rejected token → cleanup
 - Container is torn down automatically via cleanup trap (`docker compose down`)
 
 ### Testing patterns
@@ -357,7 +357,7 @@ This builds both binaries, starts a self-contained test container, deploys to it
 The build-deploy-test cycle uses two different build approaches:
 
 - **Host binary (macOS):** `cargo build --release` — standard Cargo build, produces a macOS arm64 binary
-- **Container binary (Linux):** `docker run --rm -v $(pwd):/src -w /src rust:1.93-alpine sh -c 'apk add musl-dev && cargo build --release'` — builds inside an Alpine container, produces a Linux aarch64 binary
+- **Container binary (Linux):** `scripts/dev-test.sh` builds with `rust:1.93-alpine` into `target/linux-release`, keeping the host build separate. For a manual Docker build, see [docs/development.md](docs/development.md).
 
 The `cross` crate is broken on Apple Silicon for the `aarch64-unknown-linux-musl` target. Always use the Docker approach for Linux binaries.
 
@@ -376,7 +376,7 @@ docker exec <container> pkill -f "dbr container-daemon" || true
 docker exec -d <container> dbr container-daemon
 ```
 
-Or use `scripts/dev-test.sh --skip-build` to re-test with existing binaries after a manual redeploy.
+Or use `scripts/dev-test.sh --skip-build` to re-test with existing binaries.
 
 ---
 
@@ -407,3 +407,5 @@ Releases involve two artifacts: the **dbr binary** (GitHub Releases) and the **d
 ```bash
 gh release upload vX.Y.Z scripts/install.sh
 ```
+
+Documentation update written by Codex; exact model unavailable.

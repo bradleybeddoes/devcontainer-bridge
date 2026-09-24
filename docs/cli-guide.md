@@ -26,15 +26,27 @@ script:
 curl -fsSL https://github.com/bradleybeddoes/devcontainer-bridge/releases/latest/download/install.sh | bash
 ```
 
-This places `dbr` at `~/.local/bin/dbr` (or `/usr/local/bin/dbr`). Verify:
+This places `dbr` at `/usr/local/bin/dbr` by default. Set `DBR_INSTALL_DIR`
+to choose another directory. Verify:
 
 ```bash
 dbr --version
 ```
 
-### 2. Install inside devcontainers
+### 2. Start the host daemon
 
-Add the devcontainer feature to your project's `devcontainer.json`:
+```bash
+dbr ensure
+```
+
+This generates an authentication token at `~/.config/dbr/auth-token` on first
+run and starts the host daemon if it is not already running. It is idempotent --
+running it multiple times is safe.
+
+### 3. Install inside devcontainers
+
+Add the devcontainer feature to your project's `devcontainer.json`, then
+rebuild the container after the host daemon is running:
 
 ```jsonc
 {
@@ -48,18 +60,8 @@ This installs the `dbr` binary at `/usr/local/bin/dbr` and creates the
 `dbr-open` hardlink. The container daemon starts automatically via the
 feature's entrypoint, which runs on every container start.
 
-### 3. Start the host daemon
-
-```bash
-dbr ensure
-```
-
-This generates an authentication token at `~/.config/dbr/auth-token` on first
-run and starts the host daemon if it is not already running. It is idempotent --
-running it multiple times is safe.
-
-That's it. The container daemon is already running. Ports that processes bind
-inside the container are now automatically forwarded to `localhost` on the host.
+Ports that processes bind inside the container are now automatically forwarded
+to `localhost` on the host.
 
 ---
 
@@ -97,9 +99,13 @@ container registrations.
 Both daemons resolve the token in this order:
 
 1. `--auth-token <TOKEN>` CLI flag
-2. `DCBRIDGE_AUTH_TOKEN` environment variable
-3. `--auth-token-file <PATH>` CLI flag
-4. Default file: `~/.config/dbr/auth-token`
+2. `--auth-token-file <PATH>` CLI flag
+3. `DCBRIDGE_AUTH_TOKEN` environment variable
+4. `DCBRIDGE_AUTH_TOKEN_FILE` environment variable
+5. Default file: `~/.config/dbr/auth-token`
+
+The container daemon also checks `/run/secrets/dbr-auth-token` before the
+default file when no explicit source is configured.
 
 ### Without the devcontainer feature
 
@@ -219,83 +225,14 @@ the host daemon.
 
 ---
 
-## Chrome for Claude in Devcontainers
+## Claude Code with Chrome in Devcontainers
 
-Claude Code's "Chrome for Claude" feature lets Claude read browser tabs, take
-screenshots, and navigate pages. This requires the Chrome extension on the host
-and the MCP server inside the container to communicate. `dbr` bridges this gap
-via Unix socket forwarding.
-
-> See [Chrome for Claude Integration](claude-chrome-integration.md) for the
-> full technical deep-dive.
-
-### Prerequisites
-
-- Chrome running on the host with the Claude Code extension installed
-- `dbr` socket forwarding enabled (see [Unix Socket Forwarding](#unix-socket-forwarding) above)
-- Claude Code installed inside the container
-
-### 1. Configure socket forwarding
-
-Add the native host socket pattern to `~/.config/dbr/config.toml`:
-
-```toml
-[socket_forwarding]
-watch_paths = ["/tmp/claude-mcp-browser-bridge-*/*.sock"]
-```
-
-### 2. Create the username symlink
-
-The native host creates sockets under your host username, but Claude Code in
-the container looks under the container username. Create a symlink inside the
-container:
-
-```bash
-# In your container's shell profile or entrypoint
-HOST_USER="$(ls /tmp/claude-mcp-browser-bridge-* -d 2>/dev/null | head -1 | xargs basename | sed 's/claude-mcp-browser-bridge-//')"
-CONTAINER_USER="$(whoami)"
-if [ -n "$HOST_USER" ] && [ "$HOST_USER" != "$CONTAINER_USER" ]; then
-    ln -sfn "/tmp/claude-mcp-browser-bridge-$HOST_USER" "/tmp/claude-mcp-browser-bridge-$CONTAINER_USER"
-fi
-```
-
-### 3. Add the Claude Code wrapper
-
-Claude Code defaults to a cloud WebSocket bridge for Chrome communication,
-which doesn't work from containers. This wrapper forces the local socket path:
-
-```bash
-# Add to your container shell profile (.zshrc / .bashrc)
-claude-chrome() {
-  python3 -c "
-import json
-f = '$HOME/.claude.json'
-try:
-    d = json.load(open(f))
-except (FileNotFoundError, json.JSONDecodeError):
-    d = {}
-d.setdefault('cachedGrowthBookFeatures', {})['tengu_copper_bridge'] = False
-json.dump(d, open(f, 'w'), indent=2)
-" 2>/dev/null
-  command claude "$@"
-}
-```
-
-Then launch Claude Code with `claude-chrome` instead of `claude`.
-
-### 4. Verify
-
-```bash
-# Check socket forwarding is active
-dbr status
-
-# Should show something like:
-# Socket Forwards
-# Host Path                                          Container Path
-# /tmp/claude-mcp-browser-bridge-user/12345.sock     /tmp/claude-mcp-browser-bridge-user/12345.sock
-
-# In Claude Code, the Chrome for Claude indicator should show "connected"
-```
+Anthropic's current [Claude Code with Chrome guide](https://code.claude.com/docs/en/chrome)
+uses `claude --chrome` and `/chrome` to enable and inspect the extension.
+`dbr` can mirror a host Unix socket into a container when the installed Chrome
+integration creates one, but this repository does not verify that Claude Code
+uses the mirror. See [Claude Code with Chrome in a devcontainer](claude-chrome-integration.md)
+for a socket-forwarding example and its limits.
 
 ---
 
@@ -352,7 +289,8 @@ dbr unforward 5432
 
 ### `dbr host-daemon`
 
-Run the host-side daemon. Binds control and data ports on loopback.
+Run the host-side daemon. Control and data ports bind to `0.0.0.0` when Docker
+is detected, or loopback otherwise; forwarded service ports bind to loopback.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -368,6 +306,8 @@ Run the host-side daemon. Binds control and data ports on loopback.
 | `--auth-token` | -- | Authentication token |
 | `--auth-token-file` | -- | Path to file containing auth token |
 | `--no-auth` | false | Disable token authentication |
+| `--allow-clipboard` | false | Allow authenticated clipboard image reads for this run |
+| `--no-clipboard` | false | Disable clipboard reads for this run |
 | `--socket-watch-paths` | -- | Comma-separated glob patterns for Unix sockets |
 | `--socket-container-path-prefix` | -- | Prefix for container socket paths |
 | `--socket-scan-interval-ms` | -- | Socket scan interval in milliseconds |
@@ -385,6 +325,23 @@ Run the container-side daemon inside a devcontainer.
 | `--log-level` | info | Log level (trace, debug, info, warn, error) |
 | `--log-format` | text | Log format (text or json) |
 | `--log-file` | -- | Optional file path for log output |
+| `--auth-token` | -- | Authentication token |
+| `--auth-token-file` | -- | Path to file containing auth token |
+
+### `dbr paste`
+
+Save host clipboard PNG/JPEG images into the container and print their paths.
+Clipboard access must be enabled on an authenticated host daemon. Finder
+multi-image selections are supported on macOS. See the [clipboard guide](clipboard.md)
+for setup, size limits, and tmux use.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--format` | auto | Image format: auto, png, or jpeg |
+| `--host` | auto-resolved | Host daemon address |
+| `--data-port` | 19286 | Host data port |
+| `--output-dir` | `~/.cache/dbr/paste` | Local directory for saved transfers |
+| `--tmux-target` | -- | Insert saved paths into an exact tmux pane ID |
 | `--auth-token` | -- | Authentication token |
 | `--auth-token-file` | -- | Path to file containing auth token |
 
@@ -616,11 +573,11 @@ If the container daemon fails to register with "authentication failed":
    # Container
    docker exec "$CONTAINER" cat ~/.config/dbr/auth-token
    ```
-2. If tokens differ, copy the host token to the container or pass it via
-   environment variable:
-   ```bash
-   export DCBRIDGE_AUTH_TOKEN="$(cat ~/.config/dbr/auth-token)"
-   ```
+2. If tokens differ, mount the host token file at the container's default path,
+   or pass it as `DCBRIDGE_AUTH_TOKEN` through your devcontainer's `containerEnv`.
+   Rebuild or restart the container daemon so it reads the corrected token.
+   Exporting the variable in an existing host shell does not update a running
+   container process. See [Authentication](#authentication) for setup.
 3. For testing, disable authentication:
    ```bash
    dbr host-daemon --no-auth
@@ -664,3 +621,5 @@ Use JSON format for structured log analysis:
 ```bash
 dbr host-daemon --log-format json --log-file ~/.config/dbr/daemon.log
 ```
+
+Documentation update written by Codex; exact model unavailable.

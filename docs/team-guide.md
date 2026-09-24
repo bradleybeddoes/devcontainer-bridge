@@ -37,31 +37,30 @@ The feature does not:
 
 ## Impact on VS Code Users
 
-**None.**
-
 VS Code has its own built-in port forwarding and browser opening. The `dbr`
-binary installed by the feature sits unused, exactly like `vim` or `curl` --
-present but not running.
+feature still starts a container daemon in the background. Its port forwarding
+uses separate host listeners, and browser integration requires a developer to
+set `BROWSER=dbr-open` in their shell.
 
 Specifically:
 
-- **No impact on VS Code workflows** -- the container daemon runs in the
-  background but only initiates outbound TCP connections to the host. It binds
-  no ports and consumes negligible resources when idle.
-- **No port conflicts** -- VS Code's port forwarding and `dbr` operate
-  independently. Even if both were running (unlikely), they bind to different
-  mechanisms (VS Code uses its own tunnel; `dbr` uses TCP on loopback).
-- **No environment changes** -- The feature does not set `BROWSER` or any other
-  variable. Terminal developers set `BROWSER=dbr-open` in their personal
-  dotfiles, which VS Code does not load.
-- **Negligible startup cost** -- The container daemon starts in the background
-  and registers with the host in under a second. If no host daemon is running,
-  it reconnects silently with exponential backoff.
+- **No required VS Code changes** -- the container daemon runs in the
+  background and initiates outbound TCP connections to the host. It binds no
+  TCP ports in the container. A configured socket forward creates a local
+  mirror Unix socket.
+- **Separate port forwarding** -- VS Code uses its own tunnel; `dbr` creates
+  host loopback listeners for detected container ports. Both can expose a
+  service, and `dbr` selects another host port if its preferred port is busy.
+- **No environment changes from the feature** -- It does not set `BROWSER` or
+  other user variables. Developers can set `BROWSER=dbr-open` in their own
+  shell profiles if they want browser opening.
+- **Background connection** -- The container daemon starts at container boot.
+  If no host daemon is running, it reconnects with exponential backoff.
 - **No network changes** -- The feature does not modify Docker networking,
   published ports, or `forwardPorts` in `devcontainer.json`.
 
-VS Code developers can safely ignore the feature entirely. They will not notice
-it is there.
+VS Code developers do not need to configure `BROWSER` or start the host daemon
+to use VS Code's own forwarding.
 
 ---
 
@@ -90,9 +89,9 @@ The token is generated automatically on first run and stored at
 
 ### When using the devcontainer feature
 
-If the developer's home directory is mounted into the container (the default
-for most devcontainer setups), the token file is shared automatically. No
-additional configuration is needed.
+If the host token file is available at `~/.config/dbr/auth-token` inside the
+container, the daemon reads it automatically. Check your devcontainer's home
+mounts; the feature does not copy or mount the token.
 
 ### When home directories are not shared
 
@@ -105,6 +104,10 @@ Pass the token via environment variable in `devcontainer.json`:
   }
 }
 ```
+
+Set `DCBRIDGE_AUTH_TOKEN` in the host environment that launches the
+devcontainer CLI before building or starting the container. The feature does
+not populate this variable for you.
 
 Or share the token file via a bind mount. The token is per-developer (stored in
 their home directory), not per-project.
@@ -148,19 +151,19 @@ other team members.
 
 No. VS Code uses its own internal mechanism to forward ports (over its Remote
 Development tunnel). `dbr` uses a separate TCP control channel on
-`127.0.0.1:19285`. The two systems are completely independent and do not
-interact.
+the host control port (19285 by default). That listener uses `0.0.0.0` when
+Docker is detected, or `127.0.0.1` otherwise. The two forwarding mechanisms
+are separate.
 
-If both VS Code and `dbr` happened to forward the same container port, both
-would work. In practice this does not occur because terminal developers do not
-run VS Code, and VS Code developers do not start the `dbr` container daemon.
+If both VS Code and `dbr` forward the same container port, each creates its own
+path to the service. The feature starts the `dbr` container daemon for VS Code
+containers too.
 
 ### Does this add latency to container startup?
 
-Negligible. The devcontainer feature downloads a ~3MB static binary during
-`devcontainer build` (cached in the Docker layer). On subsequent container
-starts there is zero additional startup cost -- the binary is already in the
-image.
+The feature downloads the binary during `devcontainer build` (cached in the
+Docker layer). On each container start, its entrypoint launches the daemon in
+the background.
 
 ### What if the devcontainer already publishes ports via Docker?
 
@@ -203,16 +206,17 @@ Docker Engine 20.10+. No additional Docker networking configuration is needed.
 
 ### Is this secure?
 
-Yes. All ports are bound to `127.0.0.1` (loopback only) -- the same security
-model used by Docker Desktop, `kubectl port-forward`, and SSH local forwarding.
-See [security.md](security.md) for the full threat model and security
-guarantees.
+Forwarded service ports bind to loopback. The control and data ports bind to
+`0.0.0.0` when Docker is detected so containers can reach the host. Container
+registration and opt-in clipboard reads require a token; some one-shot control
+requests do not. Keep these ports on a trusted network. See
+[security.md](security.md) for the threat model and limits.
 
 ### What happens if a developer removes the feature?
 
-Nothing breaks. Terminal developers will need to install `dbr` manually inside
-their containers (or add it via their personal dotfiles). VS Code developers
-are unaffected since they never used it.
+The next rebuild no longer installs or starts `dbr`. Terminal developers who
+still need the bridge must install and start the container daemon another way.
+VS Code's built-in forwarding does not depend on it.
 
 ### What container images does it support?
 
@@ -220,3 +224,5 @@ are unaffected since they never used it.
 container, including minimal images like `alpine`, `debian-slim`, and
 `ubuntu`. The devcontainer feature provides both `amd64` and `arm64` binaries
 and selects the correct one automatically.
+
+Documentation update written by Codex; exact model unavailable.

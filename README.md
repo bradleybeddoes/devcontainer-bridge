@@ -4,7 +4,7 @@ Automatic port forwarding, Unix socket bridging, browser URL opening, and opt-in
 
 ## The Problem
 
-The [devcontainer CLI](https://github.com/devcontainers/cli) lacks three features that VS Code provides transparently:
+The [devcontainer CLI](https://github.com/devcontainers/cli) lacks several integrations that VS Code provides transparently:
 
 1. **Port forwarding** — When a process inside a devcontainer listens on a port (e.g., a dev server on `:3000`), VS Code automatically makes it accessible on the host. The devcontainer CLI does not.
 2. **Browser opening** — When a container process tries to open a URL (e.g., an OAuth callback), VS Code opens it in the host browser. The devcontainer CLI cannot.
@@ -12,18 +12,18 @@ The [devcontainer CLI](https://github.com/devcontainers/cli) lacks three feature
 
 This breaks workflows like OAuth flows (which bind a random port, open a browser, and expect a callback on `localhost`), dev servers, and any tool that needs host-side access.
 
-**`dbr` fixes all three**, with zero changes to shared `devcontainer.json` files.
+`dbr` provides these integrations, plus opt-in clipboard image transfer. You can install it in a shared `devcontainer.json` without changing each developer's personal shell setup.
 
-> **VS Code users are not impacted.** The `dbr` binary is inert unless explicitly started. It does not set global environment variables, start background processes, or interfere with VS Code's own port forwarding. Teams can safely include the devcontainer feature — it's like having `nvim` installed but unused.
+> **VS Code users:** The feature starts a container daemon in the background on each container start. It sets no global environment variables and does not replace VS Code's port forwarding. The daemon attempts to connect to a host daemon; without one, it retries with backoff.
 
 ## Architecture
 
 ```
 ┌───────────────────── Host Machine (macOS/Linux) ────────────────────┐
 │                                                                     │
-│  dbr host-daemon (long-lived, auto-started)                         │
+│  dbr host-daemon (long-lived, started by dbr ensure)                │
 │  ├─ Control: :19285 (JSON-lines protocol)                           │
-│  ├─ Data:    :19286 (reverse data connections)                      │
+│  ├─ Data:    :19286 (reverse connections, clipboard reads)          │
 │  ├─ Accepts control connections from multiple containers            │
 │  ├─ Binds loopback:PORT for each forwarded port                     │
 │  ├─ Bridges client connections ↔ reverse data connections           │
@@ -87,9 +87,25 @@ Or build from source:
 cargo install --path .
 ```
 
-### 2. Install in your devcontainer
+### 2. Start the host daemon
 
-Add the devcontainer feature to your project's `devcontainer.json`:
+```bash
+dbr ensure   # starts host daemon if not already running, generates auth token
+```
+
+`dbr ensure` automatically generates an authentication token at `~/.config/dbr/auth-token` on first run. The container daemon reads the same token from its environment, a configured token file, or its default token path. If the container cannot access the host's token file, provide the token through `DCBRIDGE_AUTH_TOKEN` or mount a token file; see the [team guide](docs/team-guide.md#authentication-setup).
+
+If you're not using the devcontainer feature, start the daemon inside the
+container with a token file available there:
+
+```bash
+dbr container-daemon --auth-token-file ~/.config/dbr/auth-token
+```
+
+### 3. Install in your devcontainer
+
+Add the devcontainer feature to your project's `devcontainer.json`, then
+rebuild the container after the host daemon is running:
 
 ```jsonc
 {
@@ -99,21 +115,7 @@ Add the devcontainer feature to your project's `devcontainer.json`:
 }
 ```
 
-This installs the `dbr` binary and creates the `dbr-open` hardlink. The container daemon starts automatically via the feature's entrypoint — no manual setup required.
-
-### 3. Start the host daemon
-
-```bash
-dbr ensure   # starts host daemon if not already running, generates auth token
-```
-
-`dbr ensure` automatically generates an authentication token at `~/.config/dbr/auth-token` on first run. The devcontainer feature passes this token to the container daemon automatically.
-
-If you're not using the devcontainer feature, pass the token manually:
-
-```bash
-dbr container-daemon --auth-token-file ~/.config/dbr/auth-token
-```
+This installs the `dbr` binary and creates the `dbr-open` hardlink. The feature's entrypoint starts the container daemon on container boot and restarts it after unexpected exits. A rejected authentication token stops retries until the token is corrected and the container daemon is restarted. These behaviors require feature version 0.3.1 and binary v0.5.1 or later.
 
 ### 4. Configure your personal dotfiles (container side)
 
@@ -143,9 +145,13 @@ Host Path                                          Container Path
 
 ## Clipboard Images
 
-Save host clipboard PNG or JPEG images inside the container with `dbr paste`, including several files copied together in Finder. Enable access persistently with `[clipboard] enabled = true` in the host’s `~/.config/dbr/config.toml`, then run `dbr restart`. Provide the same authentication token in the container. `host-daemon --allow-clipboard` also enables access for one run; `--no-clipboard` disables it for one run.
+Save host clipboard PNG or JPEG images inside the container with `dbr paste`, including several files copied together in Finder. Enable access persistently with `[clipboard] enabled = true` in the host’s `~/.config/dbr/config.toml`, then run `dbr restart`. Provide the same authentication token in the container. `host-daemon --allow-clipboard` also enables access for one run; `--no-clipboard` disables it for one run. Clipboard sharing requires authentication and is off by default.
 
-The command prints one saved image path per line; `--tmux-target` can insert them into a specific container tmux pane without submitting input. Files remain until you remove them. Clipboard image transfer was added in **v0.4.0**; copying PNG/JPEG files directly from macOS Finder is supported in **v0.4.1**, and copying several at once is supported in **v0.5.0**. See the [clipboard guide](docs/clipboard.md) for pinned release installation that survives Mac restarts and container rebuilds, PNG/JPEG behavior, a tmux shortcut, and privacy details.
+The command prints one saved image path per line; `--tmux-target` can insert them into a specific container tmux pane without submitting input. It connects directly to the host data port, so the container daemon need not be running. Files remain until you remove them. `--format` selects `auto`, `png`, or `jpeg`, and `--output-dir` chooses the destination. Clipboard image transfer was added in **v0.4.0**; copying PNG/JPEG files directly from macOS Finder is supported in **v0.4.1**, and copying several at once is supported in **v0.5.0**. See the [clipboard guide](docs/clipboard.md) for installation, limits, a tmux shortcut, and privacy details.
+
+## Reliability in v0.5.1
+
+The feature supervises the container daemon after unexpected exits, while a rejected token stops the retry loop. The container daemon avoids repeated process-name scans for already-forwarded ports, reducing idle CPU use. Host browser opens have a ten-second limit and no longer hold up forwarding for other containers. See the [v0.5.1 release notes](docs/release-notes.md) for upgrade details, including the feature version requirement.
 
 ## CLI Usage
 
@@ -159,7 +165,7 @@ dbr status            Show active port and socket forwards (--auth-token)
 dbr forward PORT      Manually forward a port (--auth-token)
 dbr unforward PORT    Manually remove a port forward (--auth-token)
 dbr open URL          Open a URL in the host browser (--auth-token)
-dbr paste             Save host clipboard PNG/JPEG images (--format, --tmux-target)
+dbr paste             Save host clipboard PNG/JPEG images (--format, --output-dir, --tmux-target)
 ```
 
 ### Host Daemon
@@ -199,7 +205,7 @@ The container daemon resolves the host address in this order:
 3. `host.docker.internal` DNS
 4. Docker gateway IP from the container's default route
 
-Authentication token resolution order: `--auth-token` flag > `DCBRIDGE_AUTH_TOKEN` env var > `--auth-token-file` flag > default file (`~/.config/dbr/auth-token`).
+Authentication token resolution order: `--auth-token` flag > `--auth-token-file` flag > `DCBRIDGE_AUTH_TOKEN` env var > `DCBRIDGE_AUTH_TOKEN_FILE` env var > default file (`~/.config/dbr/auth-token`). The container daemon also checks `/run/secrets/dbr-auth-token` before the default file.
 
 ### Ensure
 
@@ -319,7 +325,7 @@ One host daemon serves all running devcontainers. When multiple containers forwa
 - Rate limiting on browser opens and resource caps on connections, containers, and forwards
 - All events logged with timestamps and container IDs
 - Zero `unsafe` Rust code
-- **Token authentication** — A random 64-character hex token is required on the control channel. Generated automatically on first run, stored at `~/.config/dbr/auth-token` with 0600 permissions. Disable with `--no-auth` for testing
+- **Token authentication** — Container registration and shutdown require a random 64-character hex token, generated on first run and stored at `~/.config/dbr/auth-token` with 0600 permissions. Clipboard reads require it too. One-shot status, unforward, ping, and URL-open requests do not; keep the control and data ports on a trusted network. Disable registration authentication with `--no-auth` for testing
 - **Socket path allowlist** — Only sockets matching configured `watch_paths` globs are forwarded. Default: no sockets forwarded
 - **Mirror socket permissions** — Container-side mirror sockets are created with mode 0600
 
@@ -363,10 +369,12 @@ On Apple Silicon macOS, `cross` does not work reliably for `aarch64-unknown-linu
 - [CLI Developer Guide](docs/cli-guide.md) — terminal workflow setup, troubleshooting
 - [Team Adoption Guide](docs/team-guide.md) — adding to shared configs, VS Code compatibility FAQ
 - [Development Guide](docs/development.md) — building, testing, debugging, and iterating on `dbr`
-- [Chrome for Claude Integration](docs/claude-chrome-integration.md) — using Chrome for Claude from devcontainers
+- [Claude Code with Chrome](docs/claude-chrome-integration.md) — socket forwarding example and current integration limits
+- [v0.5.1 Release Notes](docs/release-notes.md) — upgrade requirements and reliability fixes
+- [Performance](docs/performance.md) — measured CPU issue and changes
 
 ## License
 
 See [LICENSE](LICENSE) for details.
 
-Clipboard additions written by Codex; exact model unavailable. Multi-image clipboard support written by Claude (claude-opus-5).
+Clipboard additions written by Codex; exact model unavailable. Multi-image clipboard support written by Claude (claude-opus-5). Documentation update written by Codex; exact model unavailable.

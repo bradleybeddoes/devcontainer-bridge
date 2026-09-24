@@ -6,8 +6,8 @@ This document describes the threat model, security guarantees, and audit guidanc
 
 ### What we protect against
 
-- **Network exposure of forwarded ports.** All listeners bind to loopback only (`127.0.0.1` / `[::1]`). A forwarded port is never reachable from the network.
-- **Arbitrary command execution from containers.** The host daemon accepts a fixed set of protocol messages. A container cannot instruct the host to run arbitrary commands. The only host-side actions are binding loopback ports and opening validated URLs.
+- **Network exposure of forwarded ports.** Forwarded service listeners bind to loopback only (`127.0.0.1` / `[::1]`). Control and data listeners may bind to all interfaces when Docker is detected.
+- **Arbitrary command execution from containers.** The host daemon accepts a fixed set of protocol messages. A container cannot instruct the host to run arbitrary commands. Host-side actions include managing loopback port forwards, opening validated URLs, and opt-in authenticated clipboard image reads.
 - **URL-based attacks.** Only `http://` and `https://` URLs are accepted. Schemes like `file://`, `javascript:`, and `ftp://` are rejected. URLs are length-capped and rate-limited.
 - **Resource exhaustion.** Control messages are capped at 64 KB. Per-container forward limits (128), total container limits (64), and rate limiting on URL opens (5/sec) prevent a runaway or malicious container from overwhelming the host.
 - **Protocol abuse.** Malformed JSON, oversized messages, and unexpected message types are handled gracefully without crashing.
@@ -16,8 +16,8 @@ This document describes the threat model, security guarantees, and audit guidanc
 
 - **Malicious code on the host.** If an attacker has code execution on the host, they can already access anything on loopback. `dbr` does not make this worse.
 - **Container-to-container isolation.** Containers are isolated by Docker networking. `dbr` does not create cross-container communication paths.
-- **Encrypted transport.** The control and data channels use plaintext TCP on loopback. Since both endpoints are on the same machine (or within the Docker Desktop VM), TLS is unnecessary — the same trust boundary as Docker Desktop port publishing, `kubectl port-forward`, and SSH `-L` tunnels.
-- **Authentication bypass.** Token authentication secures the control channel against unauthorized registrations. Disabling it with `--no-auth` is intended only for local development and testing.
+- **Encrypted transport.** Control and data channels use plaintext TCP and may bind to all host interfaces when Docker is detected. Keep those ports within a trusted network; a token does not prevent eavesdropping.
+- **Authentication bypass.** Token authentication protects container registration, shutdown, and opt-in clipboard reads. One-shot `ListRequest`, `Ping`, `Unforward`, and `OpenUrl` requests do not require a token; an untrusted client able to reach the control port could list or remove forwards or open validated URLs. Keep that port on a trusted network. Disabling registration authentication with `--no-auth` is intended only for local development and testing.
 
 ## Two-Tier Binding Model
 
@@ -39,11 +39,12 @@ The bind address for control and data ports is **auto-detected** at startup:
 
 This auto-detection means the daemon only exposes ports on all interfaces when Docker is actually running, minimizing unnecessary network exposure. Binding to `0.0.0.0` is **required** for Docker Desktop on macOS, where containers reach the host via a gateway IP (`host.docker.internal` resolves to an address like `192.168.65.254`), not via `127.0.0.1`.
 
-When bound to `0.0.0.0`, this is safe because:
+When bound to `0.0.0.0`, keep the control and data ports within a trusted
+network. The implementation also limits exposure in these ways:
 
 - The control protocol is designed for **untrusted clients**: all messages are validated, bounded (64 KB), and parsed strictly. Unknown message types, oversized fields, and malformed JSON are rejected.
 - **Resource limits** prevent abuse: max 64 containers, max 128 forwards per container, max 1024 pending connections, 5 URL opens/sec rate limit.
-- **No privileged operations** are exposed: the only host-side actions are binding loopback ports (Tier 2) and opening validated HTTP/HTTPS URLs.
+- **Limited host actions** are exposed: managing loopback port forwards, opening validated HTTP/HTTPS URLs, and reading clipboard images when the authenticated clipboard feature is enabled.
 - The `--bind-addr` and `--no-docker-detect` flags allow explicit control over the bind address.
 
 ### Tier 2: Forwarded ports (loopback-only)
@@ -84,7 +85,9 @@ On a typical developer workstation, the control and data ports accept only the `
 
 ## Token Authentication
 
-The control channel is protected by a shared-secret token that must be presented on every `Register` message.
+Container registration requires a shared-secret token. One-shot status,
+ping, unforward, and URL-open requests are accepted without registration or a
+token; see the trust boundary above.
 
 ### Token lifecycle
 
@@ -99,9 +102,13 @@ Both daemons and CLI commands resolve the token using the same precedence:
 | Priority | Source |
 |----------|--------|
 | 1 | `--auth-token <TOKEN>` CLI flag |
-| 2 | `DCBRIDGE_AUTH_TOKEN` environment variable |
-| 3 | `--auth-token-file <PATH>` CLI flag |
-| 4 | Default file: `~/.config/dbr/auth-token` |
+| 2 | `--auth-token-file <PATH>` CLI flag |
+| 3 | `DCBRIDGE_AUTH_TOKEN` environment variable |
+| 4 | `DCBRIDGE_AUTH_TOKEN_FILE` environment variable |
+| 5 | Default file: `~/.config/dbr/auth-token` |
+
+The container daemon also checks `/run/secrets/dbr-auth-token` before the
+default file when no explicit source is configured.
 
 ### Disabling authentication
 
@@ -109,7 +116,7 @@ Pass `--no-auth` to `dbr host-daemon` or `dbr ensure` to accept any `Register` r
 
 ### Devcontainer feature integration
 
-The devcontainer feature's entrypoint script reads the auth token from the default file path. When the host and container share the same home directory mount (common in devcontainer setups), no additional configuration is needed.
+The devcontainer feature's entrypoint starts the container daemon; the daemon reads the token. If the host token file is also available at the container's default path, no additional token configuration is needed. The feature itself does not mount or copy that file.
 
 For containers without a shared home directory, pass the token via environment variable:
 
@@ -119,6 +126,16 @@ For containers without a shared home directory, pass the token via environment v
   "DCBRIDGE_AUTH_TOKEN": "${localEnv:DCBRIDGE_AUTH_TOKEN}"
 }
 ```
+
+## Clipboard Read Security
+
+Host clipboard reads are disabled by default. The host must opt in with
+`[clipboard] enabled = true` or `host-daemon --allow-clipboard`, and the
+request on the data port must carry the host token. Clipboard access cannot be
+enabled together with `--no-auth`. An authorized client can read a supported
+image, including the contents of PNG/JPEG files currently copied in macOS
+Finder, without a separate host prompt. Transfers use plaintext TCP; see the
+[clipboard guide](clipboard.md) for transfer limits and retained-file behavior.
 
 ## Unix Socket Forwarding Security
 
@@ -145,7 +162,7 @@ Container-side mirror sockets are created with file mode `0600` (owner read/writ
 | Limit | Default | Configurable |
 |-------|---------|-------------|
 | Max forwarded sockets | 16 | `max_socket_forwards` in config TOML |
-| Scan interval | 5000ms | `scan_interval_ms` in config TOML |
+| Scan interval | 2000ms | `scan_interval_ms` in config TOML |
 | Socket path length | 108 chars | No (Unix kernel limit) |
 
 ## URL Validation
@@ -154,24 +171,24 @@ When a container sends an `OpenUrl` message, the host daemon validates the URL b
 
 ### Validation rules
 
-1. **Scheme whitelist:** Only `http://` and `https://` are accepted (case-insensitive on both the container client and host daemon). All other schemes (`file://`, `ftp://`, `javascript:`, `data:`, etc.) are rejected with `BrowserError::InvalidScheme`.
-2. **Length cap:** URLs longer than 2048 characters are rejected with `BrowserError::UrlTooLong`.
-3. **Control character rejection:** URLs containing ASCII control characters (newlines, null bytes, tabs, etc.) are rejected with `BrowserError::InvalidCharacters`. This prevents log injection and argument confusion.
+1. **Scheme whitelist:** Only `http://` and `https://` are accepted (case-insensitive on both the container client and host daemon). Other schemes are rejected.
+2. **Length cap:** URLs longer than 2048 characters are rejected.
+3. **Control character rejection:** URLs containing ASCII control characters (newlines, null bytes, tabs, etc.) are rejected. This prevents log injection and argument confusion.
 4. **Rate limiting:** A sliding window allows at most 5 URL opens per second. Excess requests are rejected with `BrowserError::RateLimited`.
 
 ### Command injection prevention
 
-The URL is passed as a single argument to `Command::new("open").arg(url)` (or `xdg-open`). It is **not** passed through a shell, so shell metacharacters in the URL cannot cause command injection. See `src/host/browser.rs:144-150`.
+The URL is passed as a single argument to the browser command, without a shell, so shell metacharacters in the URL cannot cause command injection. See `src/host/browser.rs`.
 
 ### Port rewriting
 
-When a container port is forwarded to a different host port (due to conflicts), `localhost:PORT` and `127.0.0.1:PORT` in URLs are rewritten to use the correct host port. Only these two host patterns are rewritten — external hostnames are never modified.
+When a container port is forwarded to a different host port (due to conflicts), `localhost:PORT`, `127.0.0.1:PORT`, and `[::1]:PORT` in URLs are rewritten to use the correct host port. External hostnames are not modified.
 
 ## Control Channel Hardening
 
 ### Message size limits
 
-Every control message is bounded to **64 KB** (`MAX_MESSAGE_SIZE` in `src/control.rs:17`). The `read_message` function uses a bounded read strategy: it checks buffer length against the limit before allocating, preventing memory exhaustion from a peer that sends data without a newline terminator.
+Every control message is bounded to **64 KB** (`MAX_MESSAGE_SIZE` in `src/control.rs`). The `read_message` function uses a bounded read strategy, preventing memory exhaustion from a peer that sends data without a newline terminator.
 
 ### Protocol strictness
 
@@ -180,7 +197,7 @@ Every control message is bounded to **64 KB** (`MAX_MESSAGE_SIZE` in `src/contro
 - Unknown fields within a known message type are deserialization errors (`deny_unknown_fields` is enforced on the `Message` enum and `ForwardInfo`).
 - Missing required fields are deserialization errors.
 - Port values (`u16`) that are negative or exceed 65535 are rejected by serde deserialization.
-- The data channel handshake (`ConnectReady`) uses the same bounded read, then switches to raw TCP proxying — no further JSON parsing occurs on data connections.
+- A reverse data connection starts with a bounded `ConnectReady` message, then switches to raw proxying. One-shot clipboard connections use a bounded `ClipboardRead` request and response headers before image bytes.
 
 ### Field length limits
 
@@ -191,23 +208,23 @@ Every control message is bounded to **64 KB** (`MAX_MESSAGE_SIZE` in `src/contro
 
 | Limit | Value | Location |
 |-------|-------|----------|
-| Max containers | 64 | `src/host/mod.rs:47` |
-| Max forwards per container | 128 | `src/host/mod.rs:50` |
-| Max pending connections | 1024 | `src/host/proxy.rs:65` |
-| Control message size | 64 KB | `src/control.rs:17` |
-| Container ID / hostname length | 256 chars | `src/host/mod.rs:53` |
-| Connection ID length | 128 chars | `src/host/mod.rs:56` |
-| URL length | 2048 chars | `src/host/browser.rs:15` |
-| URL open rate | 5/sec | `src/host/browser.rs:18` |
-| ConnectRequest timeout | 10 sec | `src/host/proxy.rs:20` |
-| Heartbeat interval | 30 sec | `src/host/mod.rs:38` |
-| Missed pongs before disconnect | 3 | `src/host/mod.rs:41` |
+| Max containers | 64 | `src/host/mod.rs` |
+| Max forwards per container | 128 | `src/host/mod.rs` |
+| Max pending connections | 1024 | `src/host/proxy.rs` |
+| Control message size | 64 KB | `src/control.rs` |
+| Container ID / hostname length | 256 chars | `src/host/mod.rs` |
+| Connection ID length | 128 chars | `src/host/mod.rs` |
+| URL length | 2048 chars | `src/protocol.rs` |
+| URL open rate | 5/sec | `src/host/browser.rs` |
+| ConnectRequest timeout | 10 sec | `src/host/proxy.rs` |
+| Heartbeat interval | 30 sec | `src/host/mod.rs` |
+| Unanswered pings allowed | 3 (disconnect when exceeded) | `src/host/mod.rs` |
 | Max forwarded sockets | 16 | `config.toml` `[socket_forwarding]` |
 | Socket path length | 108 chars | Unix `sun_path` limit |
 
 ### Heartbeat and dead connection detection
 
-The host daemon sends `Ping` messages every 30 seconds on each container's control connection. If 3 consecutive pings go unanswered, the container is considered dead and all its forwards are torn down. This prevents leaked listeners from accumulating when containers crash without a clean disconnect.
+The host daemon sends `Ping` messages every 30 seconds on each container's control connection. If the unanswered-ping count exceeds 3, the container is considered dead and all its forwards are torn down. This prevents leaked listeners from accumulating when containers crash without a clean disconnect.
 
 ## No Elevated Privileges
 
@@ -215,10 +232,8 @@ Neither daemon requires root or elevated privileges:
 
 - **Container daemon** reads `/proc/net/tcp` and `/proc/net/tcp6`, which are world-readable in Linux.
 - **Container daemon** binds no ports — it only initiates outbound TCP connections.
-- **Host daemon** binds to unprivileged ports (19285, 19286, and forwarded ports >= 1024 by default).
+- **Host daemon** uses unprivileged control and data ports (19285 and 19286 by default). It attempts to bind each forwarded service's port; binding a privileged port depends on the host user's OS permissions.
 - **No Docker socket access.** The container daemon does not need `/var/run/docker.sock`. It communicates with the host daemon over TCP only.
-
-The minimum forwarded port is configurable (default: 1024) to prevent privileged port forwarding without explicit opt-in.
 
 ## Auditability
 
@@ -261,7 +276,7 @@ The TOML config file parser (`~/.config/dbr/config.toml`) uses `deny_unknown_fie
 - **Static binaries:** Release binaries are statically linked (musl on Linux), with no runtime dependencies.
 - **SHA256 checksums:** Every release publishes checksums alongside the binaries for verification.
 - **No unsafe code:** The project targets zero `unsafe` blocks. All memory safety is enforced by the Rust compiler.
-- **Dependency auditing:** `cargo audit` and `cargo deny check` are run in CI to catch known vulnerabilities and license issues in dependencies.
+- **Dependency auditing:** CI runs `rustsec/audit-check` to detect known Rust dependency vulnerabilities.
 
 ### Minimal dependency tree
 
@@ -332,3 +347,5 @@ python3 -c "import socket; s=socket.socket(); s.connect(('127.0.0.1',19285)); s.
 ```
 
 The daemon should handle this gracefully without crashing or allocating excessive memory.
+
+Documentation update written by Codex; exact model unavailable.

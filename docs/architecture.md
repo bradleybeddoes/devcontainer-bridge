@@ -18,14 +18,14 @@ The solution mirrors SSH reverse port forwarding (`ssh -R`): the container daemo
 
 ### Two host-side ports
 
-The host daemon listens on two TCP ports, bound to all interfaces (`0.0.0.0`) by default so containers can reach them via Docker Desktop's gateway IP:
+The host daemon listens on two TCP ports. It binds them to `0.0.0.0` when Docker is detected so containers can reach them, and to `127.0.0.1` otherwise:
 
 | Port | Default | Default Bind | Role |
 |------|---------|-------------|------|
-| **Control** | `19285` | `0.0.0.0` | JSON-line protocol messages (registration, forward/unforward, heartbeats, URL open requests) |
-| **Data** | `19286` | `0.0.0.0` | Reverse data connections for TCP proxying (one per client connection) |
+| **Control** | `19285` | Docker-dependent | JSON-line protocol messages (registration, forward/unforward, heartbeats, URL open requests) |
+| **Data** | `19286` | Docker-dependent | Reverse data connections and clipboard image reads |
 
-The bind address is configurable via `--bind-addr` (e.g., `--bind-addr 127.0.0.1` for loopback-only).
+The bind address is configurable via `--bind-addr` (e.g., `--bind-addr 127.0.0.1` for loopback-only). `--no-docker-detect` also forces the loopback default.
 
 Separating control from data keeps the protocol simple — the control channel is a persistent, framed JSON-line stream, while data connections carry raw TCP bytes after a one-line handshake.
 
@@ -185,7 +185,7 @@ The host validates the URL, rewrites `localhost` ports if the container port is 
 
 **Direction:** Either
 
-Keepalive heartbeat. The host sends `Ping` every 30 seconds. If 3 consecutive pongs are missed, the container is considered dead and disconnected.
+Keepalive heartbeat. The host sends `Ping` every 30 seconds and disconnects a container once the unanswered-ping count exceeds 3.
 
 ```json
 {"type":"Ping"}
@@ -289,7 +289,7 @@ Each `ForwardInfo` contains: `container_id`, `hostname`, `port` (container), `ho
 
 ### Data Channel Handshake (Port 19286)
 
-The data channel is used exclusively for reverse data connections. The protocol is:
+For reverse TCP or Unix socket connections, the protocol is:
 
 1. Container opens a new TCP connection to `host:19286`.
 2. Container sends exactly one JSON line:
@@ -304,6 +304,12 @@ The data channel is used exclusively for reverse data connections. The protocol 
 | `conn_id` | string | Must match a pending `ConnectRequest`. Unmatched IDs are logged and the connection is dropped. |
 
 The host uses the same bounded `read_message` function for the handshake line, enforcing the 64 KB limit and preventing OOM from a malicious peer.
+
+The data port also accepts one-shot clipboard reads. An authenticated `ClipboardRead` line requests `auto`, `png`, or `jpeg`. The host returns `ClipboardReady` with a format and byte count followed by that many raw bytes, or `ClipboardError`. For multiple Finder images, `ClipboardBatchReady` first gives the count, followed by a `ClipboardReady` header and bytes for each image. The host must opt in to clipboard access. See the [clipboard guide](clipboard.md) for limits and privacy behavior.
+
+### Shutdown
+
+`dbr stop` sends `Shutdown{auth_token}` as the first message on a control connection. The host accepts it only with the configured token, unless authentication is disabled.
 
 ---
 
@@ -368,11 +374,11 @@ Only sockets in state `0A` (hex for TCP state `LISTEN`) are relevant. The scanne
 
 ### Process Name Resolution
 
-After identifying listening ports, the scanner attempts to resolve the process name:
+For newly detected listening ports owned by the daemon's user, the scanner attempts to resolve the process name. It skips ports already forwarded and sockets owned by other users before walking process file descriptors:
 
 1. Read the socket inode from field index 9 of the `/proc/net/tcp` line.
-2. Walk `/proc/{pid}/fd/` directories for all PIDs.
-3. For each file descriptor, `readlink` to check if it points to `socket:[{inode}]`.
+2. Walk `/proc/{pid}/fd/` directories once for the remaining socket inodes.
+3. For each file descriptor, `readlink` to check whether it matches one of those inodes.
 4. If matched, read `/proc/{pid}/comm` for the process name.
 
 This is **best-effort** — it may fail due to permission restrictions (reading other users' `/proc/{pid}/fd`) or race conditions (process exits between scan and lookup). Failure is non-fatal; the port is still forwarded with `process_name: null`.
@@ -453,7 +459,7 @@ Pending connections are stored in a `HashMap<String, oneshot::Sender<TcpStream>>
 
 The host daemon uses a two-tier binding model:
 
-**Control and data ports** bind to all interfaces (`0.0.0.0`) by default, configurable via `--bind-addr`. This is necessary for Docker Desktop on macOS where containers reach the host via a gateway IP, not loopback.
+**Control and data ports** bind to `0.0.0.0` when Docker is detected and `127.0.0.1` otherwise, configurable via `--bind-addr` or `--no-docker-detect`. Docker Desktop containers reach the host via a gateway IP, not loopback.
 
 **Forwarded port listeners** always bind to **loopback only**, regardless of `--bind-addr`:
 
@@ -535,7 +541,7 @@ This ensures that if the host daemon restarts, all port forwards are re-establis
 
 ### Heartbeat / Keepalive
 
-The host sends `Ping` to each container every **30 seconds**. If **3 consecutive pongs** are missed (90 seconds without a response), the container is considered dead and disconnected.
+The host sends `Ping` to each container every **30 seconds**. When the unanswered-ping count exceeds **3**, the container is disconnected.
 
 The container responds to `Ping` with `Pong` immediately. If the container detects a control channel error while sending `Pong`, it enters the reconnection loop.
 
@@ -545,15 +551,14 @@ The container responds to `Ping` with `Pong` immediately. If the container detec
 
 ### Container Daemon
 
-The container daemon handles three shutdown triggers:
+The container daemon handles these shutdown triggers:
 
 | Signal | Behavior |
 |--------|----------|
 | `SIGTERM` | Clean shutdown: send `Unforward` for all ports, close control connection, exit. |
-| `SIGHUP` | Same as SIGTERM. |
 | `SIGINT` (Ctrl+C) | Same as SIGTERM (handled via the external shutdown watch channel). |
 
-Additionally, the container daemon monitors its **parent PID** every 5 seconds. If the parent PID changes from its initial value (indicating reparenting to init, PID 1), the daemon treats this as a container shutdown signal. This handles the case where `docker compose exec -d` does not propagate signals on container stop.
+There is no `SIGHUP` handler or parent-PID monitor. The feature entrypoint supervises the daemon: it restarts unexpected exits, but stops on a clean exit or a rejected authentication token.
 
 All shutdown triggers are unified through an internal `watch` channel. The session loop sends `Unforward` for every active port before exiting.
 
@@ -609,9 +614,9 @@ Default values:
 | Heartbeat interval | 30s |
 | Missed pongs threshold | 3 |
 | Connect timeout | 10s |
-| Socket scan interval | 5s |
+| Socket scan interval | 2s |
 | Max sockets | 16 |
-| Container socket base path | /tmp |
+| Container socket path | Host path by default; optional `container_path_prefix` rewrites it |
 
 ---
 
@@ -620,7 +625,7 @@ Default values:
 The container daemon applies filters to scanned ports before forwarding:
 
 1. **Exclude ports** (`--exclude-ports`): ports in this set are never forwarded. The control and data ports are always auto-excluded.
-2. **Include ports** (`--include-ports`): if non-empty, only ports in this set are forwarded (allowlist mode). Merged with `forwardPorts` from `devcontainer.json` if present.
+2. **Include ports** (`include_ports` in config TOML): if non-empty, only ports in this set are forwarded (allowlist mode). There is no `--include-ports` flag or automatic merge with `devcontainer.json`.
 3. **Exclude process**: a regex pattern matched against the process name. Matching ports are excluded. Implemented in `filter.rs`, but no CLI flag is wired to it yet, so it is unreachable today.
 
 Filter evaluation order: exclude ports checked first (takes precedence), then include allowlist, then process regex. The default (no filters) forwards all detected listening ports, matching VS Code behavior.
@@ -634,7 +639,7 @@ Filter evaluation order: exclude ports checked first (takes precedence), then in
 The `dbr open <URL>` subcommand (and the `dbr-open` hardlink for `BROWSER` env var integration):
 
 1. Validates the URL: must be `http://` or `https://`, max 2048 characters.
-2. Connects to the host control port on `127.0.0.1`.
+2. Resolves the host from `DCBRIDGE_HOST`, `host.docker.internal`, or the Docker gateway, then connects to its control port.
 3. Sends `OpenUrl{url}`.
 4. Waits for `OpenUrlAck`.
 
@@ -643,7 +648,7 @@ The `dbr open <URL>` subcommand (and the `dbr-open` hardlink for `BROWSER` env v
 On receiving `OpenUrl`:
 
 1. Validates the URL (scheme whitelist, length cap, case-insensitive scheme check).
-2. **Rewrites localhost ports**: if the URL contains `localhost:{port}` or `127.0.0.1:{port}` and that container port is mapped to a different host port, the port is rewritten. For example, if container port 3000 is forwarded to host port 3001, `http://localhost:3000/callback` becomes `http://localhost:3001/callback`.
+2. **Rewrites loopback ports**: if the URL contains `localhost:{port}`, `127.0.0.1:{port}`, or `[::1]:{port}` and that container port is mapped to a different host port, the port is rewritten. For example, if container port 3000 is forwarded to host port 3001, `http://localhost:3000/callback` becomes `http://localhost:3001/callback`.
 3. **Rate limiting**: sliding window of 1 second, maximum 5 opens per second. Excess requests are rejected.
 4. Opens the URL via `open` (macOS) or `xdg-open` (Linux). The URL is passed as a single process argument (not via shell) to prevent command injection.
 5. Returns `OpenUrlAck{success}`.
@@ -732,3 +737,5 @@ The `ensure` subcommand guarantees the host daemon is running:
 4. Write PID to `~/.config/dbr/daemon.pid`.
 5. Poll for readiness (connect + Ping/Pong) every 200ms, up to 5 seconds.
 6. If ready, exit 0. If timeout, exit with error.
+
+Documentation update written by Codex; exact model unavailable.
