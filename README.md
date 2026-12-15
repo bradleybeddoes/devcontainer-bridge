@@ -51,7 +51,7 @@ This breaks workflows like OAuth flows (which bind a random port, open a browser
 
 All TCP connections flow **container -> host** (reverse connection model). This is required because macOS Docker Desktop runs containers inside a Linux VM — the host cannot initiate connections into the container.
 
-Control and data ports bind to an auto-detected address: `0.0.0.0` when Docker is running (so containers can reach the host), `127.0.0.1` otherwise. Override with `--bind-addr` or `--no-docker-detect`. Forwarded per-port listeners always bind to loopback only.
+Control and data ports bind to an auto-detected address: `0.0.0.0` when Docker or Podman is running (so containers can reach the host), `127.0.0.1` otherwise. Override with `--bind-addr` or `--no-docker-detect`. Forwarded per-port listeners always bind to loopback only.
 
 ### TCP Data Flow
 
@@ -177,7 +177,7 @@ dbr host-daemon [--bind-addr ADDR] [--no-docker-detect]
                 [--log-file PATH] [--exit-on-idle]
 ```
 
-By default, the host daemon auto-detects whether to bind to `0.0.0.0` (Docker running) or `127.0.0.1` (no Docker). Use `--bind-addr` to set an explicit address, or `--no-docker-detect` to force loopback. Use `--browser-cmd` to override the default browser command (e.g., `/usr/bin/true` for headless testing). The daemon stays running after the last container disconnects; pass `--exit-on-idle` to exit instead.
+By default, the host daemon auto-detects whether to bind to `0.0.0.0` (Docker or Podman running) or `127.0.0.1` (no container runtime). Use `--bind-addr` to set an explicit address, or `--no-docker-detect` to force loopback. Use `--browser-cmd` to override the default browser command (e.g., `/usr/bin/true` for headless testing). The daemon stays running after the last container disconnects; pass `--exit-on-idle` to exit instead.
 
 Authentication is enabled by default. A token is generated at `~/.config/dbr/auth-token` on first run. Pass `--no-auth` to disable.
 
@@ -312,7 +312,7 @@ One host daemon serves all running devcontainers. When multiple containers forwa
 
 ## Security
 
-- **Two-tier binding model** — Forwarded per-port listeners bind to **loopback only** (`127.0.0.1` / `[::1]`), never `0.0.0.0`. Control and data ports use auto-detected binding (`0.0.0.0` when Docker is detected, `127.0.0.1` otherwise), overridable via `--bind-addr` or `--no-docker-detect`
+- **Two-tier binding model** — Forwarded per-port listeners bind to **loopback only** (`127.0.0.1` / `[::1]`), never `0.0.0.0`. Control and data ports use auto-detected binding (`0.0.0.0` when Docker or Podman is detected, `127.0.0.1` otherwise), overridable via `--bind-addr` or `--no-docker-detect`
 - Only `http://` and `https://` URLs accepted for browser opening
 - No Docker socket access required
 - No elevated privileges needed

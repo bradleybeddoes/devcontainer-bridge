@@ -26,10 +26,10 @@ pub struct Cli {
 pub enum Command {
     /// Run the host-side daemon (binds control + data ports).
     ///
-    /// By default, the bind address is auto-detected: if Docker is running,
-    /// control and data ports bind to 0.0.0.0 (all interfaces) so containers
-    /// can reach the host via Docker Desktop's gateway IP. If Docker is not
-    /// detected, they bind to 127.0.0.1 (loopback only).
+    /// By default, the bind address is auto-detected: if Docker or Podman is
+    /// running, control and data ports bind to 0.0.0.0 (all interfaces) so
+    /// containers can reach the host via the gateway IP. If no container
+    /// runtime is detected, they bind to 127.0.0.1 (loopback only).
     /// Forwarded per-port listeners always bind to loopback only.
     /// Use --bind-addr to set an explicit address, or --no-docker-detect
     /// to skip detection and default to 127.0.0.1.
@@ -38,15 +38,15 @@ pub enum Command {
         /// IP address to bind control and data listeners to.
         ///
         /// When omitted, the bind address is auto-detected based on whether
-        /// Docker is running (0.0.0.0 if Docker detected, 127.0.0.1 otherwise).
+        /// Docker or Podman is running (0.0.0.0 if detected, 127.0.0.1 otherwise).
         /// Forwarded per-port listeners always bind to loopback regardless.
         #[arg(long)]
         bind_addr: Option<IpAddr>,
 
-        /// Skip Docker detection and bind to 127.0.0.1.
+        /// Skip container runtime detection and bind to 127.0.0.1.
         ///
-        /// When set, disables the automatic Docker detection that would bind
-        /// to 0.0.0.0. Ignored if --bind-addr is explicitly provided.
+        /// When set, disables the automatic Docker/Podman detection that would
+        /// bind to 0.0.0.0. Ignored if --bind-addr is explicitly provided.
         #[arg(long)]
         no_docker_detect: bool,
 

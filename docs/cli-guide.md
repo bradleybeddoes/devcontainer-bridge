@@ -359,7 +359,7 @@ Run the host-side daemon. Binds control and data ports on loopback.
 | `--control-port` | 19285 | Control channel port |
 | `--data-port` | 19286 | Data channel port |
 | `--bind-addr` | auto-detected | Bind address for control and data ports |
-| `--no-docker-detect` | false | Skip Docker detection, bind to loopback |
+| `--no-docker-detect` | false | Skip Docker/Podman detection, bind to loopback |
 | `--log-level` | info | Log level (trace, debug, info, warn, error) |
 | `--log-format` | text | Log format (text or json) |
 | `--log-file` | -- | Optional file path for log output |
