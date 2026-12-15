@@ -34,10 +34,10 @@ The bind address for control and data ports is **auto-detected** at startup:
 
 1. **`--bind-addr` explicitly set** -- uses the specified address, no auto-detection.
 2. **`--no-docker-detect` flag set** -- binds to `127.0.0.1`, no auto-detection.
-3. **Docker detected** (via `docker info`) -- binds to `0.0.0.0` (all interfaces) so containers can reach the host via Docker Desktop's gateway IP (`host.docker.internal`).
-4. **No Docker detected** -- binds to `127.0.0.1` (loopback only).
+3. **Container runtime detected** (via `docker info`, then `podman info`) -- binds to `0.0.0.0` (all interfaces) so containers can reach the host via the gateway IP (`host.docker.internal`).
+4. **No container runtime detected** -- binds to `127.0.0.1` (loopback only).
 
-This auto-detection means the daemon only exposes ports on all interfaces when Docker is actually running, minimizing unnecessary network exposure. Binding to `0.0.0.0` is **required** for Docker Desktop on macOS, where containers reach the host via a gateway IP (`host.docker.internal` resolves to an address like `192.168.65.254`), not via `127.0.0.1`.
+This auto-detection means the daemon only exposes ports on all interfaces when Docker or Podman is actually running, minimizing unnecessary network exposure. Binding to `0.0.0.0` is **required** for Docker Desktop on macOS, where containers reach the host via a gateway IP (`host.docker.internal` resolves to an address like `192.168.65.254`), not via `127.0.0.1`.
 
 When bound to `0.0.0.0`, this is safe because:
 

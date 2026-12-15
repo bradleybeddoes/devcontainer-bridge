@@ -454,12 +454,12 @@ impl Default for HostConfig {
     }
 }
 
-/// Detect whether Docker is running by executing `docker info`.
-///
-/// Returns `true` if the `docker info` command exits successfully, indicating
-/// Docker (Desktop or Engine) is available and running.
-async fn detect_docker() -> bool {
-    tokio::process::Command::new("docker")
+/// Container runtimes checked for auto-detection, in priority order.
+const CONTAINER_RUNTIMES: &[&str] = &["docker", "podman"];
+
+/// Detect whether a container runtime is available by running `<runtime> info`.
+async fn runtime_available(runtime: &str) -> bool {
+    tokio::process::Command::new(runtime)
         .arg("info")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -469,13 +469,28 @@ async fn detect_docker() -> bool {
         .unwrap_or(false)
 }
 
+/// Return the first available runtime from `runtimes`.
+async fn detect_runtime<'a>(runtimes: &[&'a str]) -> Option<&'a str> {
+    for &runtime in runtimes {
+        if runtime_available(runtime).await {
+            return Some(runtime);
+        }
+    }
+    None
+}
+
+/// Detect a running container runtime (Docker or Podman).
+async fn detect_container_runtime() -> Option<&'static str> {
+    detect_runtime(CONTAINER_RUNTIMES).await
+}
+
 /// Resolve the effective bind address for the control and data listeners.
 ///
 /// Resolution priority:
 /// 1. `config.bind_addr` explicitly set -> use that address
 /// 2. `config.no_docker_detect` set -> bind to `127.0.0.1`
-/// 3. Docker detected via `docker info` -> bind to `0.0.0.0`
-/// 4. No Docker detected -> bind to `127.0.0.1`
+/// 3. Docker or Podman detected via `<runtime> info` -> bind to `0.0.0.0`
+/// 4. No container runtime detected -> bind to `127.0.0.1`
 async fn resolve_bind_addr(config: &HostConfig) -> std::net::IpAddr {
     if let Some(addr) = config.bind_addr {
         info!("Using configured bind address {}", addr);
@@ -485,16 +500,17 @@ async fn resolve_bind_addr(config: &HostConfig) -> std::net::IpAddr {
     if config.no_docker_detect {
         let addr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         info!(
-            "No Docker detected, binding to {}. Use --bind-addr to override.",
+            "Container runtime detection disabled, binding to {}. Use --bind-addr to override.",
             addr
         );
         return addr;
     }
 
-    if detect_docker().await {
+    if let Some(runtime) = detect_container_runtime().await {
         let addr = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
         info!(
-            "Docker detected, binding control/data ports to {} for container connectivity. \
+            runtime,
+            "Container runtime detected, binding control/data ports to {} for container connectivity. \
              Use --bind-addr 127.0.0.1 or --no-docker-detect to restrict.",
             addr
         );
@@ -502,7 +518,7 @@ async fn resolve_bind_addr(config: &HostConfig) -> std::net::IpAddr {
     } else {
         let addr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         info!(
-            "No Docker detected, binding to {}. Use --bind-addr to override.",
+            "No container runtime detected, binding to {}. Use --bind-addr to override.",
             addr
         );
         addr
@@ -1846,5 +1862,38 @@ async fn handle_client_connection(client_conn: ClientConnection, ctx: &DaemonCon
     // Decrement active connection count
     if let Some(trk) = tracker {
         trk.decrement();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fake_runtime(dir: &std::path::Path, name: &str, exit_code: i32) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\nexit {exit_code}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn detect_runtime_falls_back_to_next_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir
+            .path()
+            .join("missing-runtime")
+            .to_string_lossy()
+            .into_owned();
+        let docker = fake_runtime(dir.path(), "docker", 1);
+        let podman = fake_runtime(dir.path(), "podman", 0);
+        let runtimes = [docker.as_str(), missing.as_str(), podman.as_str()];
+        assert_eq!(detect_runtime(&runtimes).await, Some(podman.as_str()));
+        assert_eq!(
+            detect_runtime(&[docker.as_str(), missing.as_str()]).await,
+            None
+        );
     }
 }
