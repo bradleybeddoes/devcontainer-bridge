@@ -4,6 +4,8 @@ Notable changes to `devcontainer-bridge` are documented here.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-18
+
 ### Security
 
 - **Breaking:** one-shot `OpenUrl`, `ListRequest`, and `Unforward` requests on the control port now require the auth token. They were previously served to any client that could reach the port, which binds to all interfaces when Docker is detected, and the CLI accepted `--auth-token` for them without sending it. `Ping` remains open for health checks. A host and a client on different sides of this release cannot serve each other's `dbr open`, `dbr status`, or `dbr unforward`, so upgrade the host binary and the devcontainer binary together. Port forwarding is unaffected by the mismatch.

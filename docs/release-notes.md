@@ -1,3 +1,44 @@
+# v0.6.0
+
+A security release with one breaking change. The devcontainer feature is
+unchanged.
+
+## One-shot control requests now require the token
+
+`dbr open`, `dbr status`, and `dbr unforward` each send a single request on
+the control port without registering first. The host served those requests to
+any client that could reach the port, and the port binds to all interfaces
+when Docker is detected. Anyone on the same network could open `http`/`https`
+pages in your browser, list your forwards, or remove them. The CLI accepted
+`--auth-token` for these commands and then did not send it.
+
+The host now rejects all three unless they carry its token, and compares
+tokens in constant time. A health-check `Ping` is the only request still
+answered without one, so `dbr ensure` works as before.
+
+⚠️ **Upgrade the host binary and the devcontainer binary together.** Across the
+version boundary a v0.6.0 host does not serve these commands from an older
+client, and an older host does not understand them from a v0.6.0 client. Port
+forwarding is unaffected by the mismatch; `BROWSER=dbr-open` is not.
+
+⚠️ **`dbr-open` now needs to read the token.** It runs as the developer's user
+inside the container, not as the container daemon. A token passed through
+`DCBRIDGE_AUTH_TOKEN` always works. A token file bind-mounted `0600` works only
+if that user owns it. The CLI commands now also look for the token at
+`/run/secrets/dbr-auth-token`, as the container daemon already did.
+
+## Open URLs from a machine reached over SSH
+
+The host daemon now listens on an owner-only Unix socket at
+`~/.config/dbr/open.sock`. It answers `OpenUrl` and nothing else, and file
+permissions take the place of the token.
+
+Forward it with `ssh -R` and a headless server can open URLs in your desktop
+browser: `aws sso login`, OAuth flows, a tmux URL picker. The server never
+holds your token and cannot reach the rest of the control protocol. Point
+`dbr open` at the forwarded socket with `--open-socket` or
+`DCBRIDGE_OPEN_SOCKET`. See the [remote hosts guide](remote-hosts.md).
+
 # v0.5.1
 
 A fix-only release. No new commands, flags, or configuration, and the wire
@@ -52,4 +93,4 @@ Feature references pinned to `dbr:0` or `dbr:latest` pick up **0.3.1** on the
 next rebuild with no edit. A reference pinned to an exact feature version needs
 updating to `0.3.1`.
 
-Written by Claude (claude-opus-5).
+Written by Claude (claude-opus-5). v0.6.0 notes written by Claude (claude-fable-5-2).
