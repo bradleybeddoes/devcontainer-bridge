@@ -96,6 +96,14 @@ pub enum Command {
         #[arg(long)]
         no_auth: bool,
 
+        /// Unix socket that accepts URL-open requests from this user without
+        /// a token [default: ~/.config/dbr/open.sock].
+        ///
+        /// Nothing but OpenUrl is served on it, so it can be forwarded to a
+        /// host you log in to over SSH. See docs/remote-hosts.md.
+        #[arg(long)]
+        open_socket: Option<std::path::PathBuf>,
+
         /// Allow authenticated PNG/JPEG reads from the host clipboard (overrides config).
         #[arg(long, conflicts_with_all = ["no_auth", "no_clipboard"])]
         allow_clipboard: bool,
@@ -302,6 +310,12 @@ BROWSER INTEGRATION:
         /// Host daemon control port.
         #[arg(long, default_value_t = DEFAULT_CONTROL_PORT)]
         control_port: u16,
+
+        /// Send the request through a host daemon's open socket instead of
+        /// the control port; no token is needed. Also read from
+        /// DCBRIDGE_OPEN_SOCKET.
+        #[arg(long)]
+        open_socket: Option<std::path::PathBuf>,
 
         /// Authentication token for the control channel.
         #[arg(long)]

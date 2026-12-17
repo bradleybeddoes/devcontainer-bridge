@@ -84,6 +84,15 @@ pub fn token_file_path() -> Result<PathBuf, AuthError> {
     Ok(config_dir.join(TOKEN_FILE_NAME))
 }
 
+/// Returns the default open socket path (`~/.config/dbr/open.sock`).
+///
+/// # Errors
+///
+/// Returns [`AuthError::Io`] if the home directory cannot be determined.
+pub fn open_socket_path() -> Result<PathBuf, AuthError> {
+    Ok(config_dir()?.join("open.sock"))
+}
+
 /// Validates that a token string has the correct format (64 hex characters).
 pub fn validate_token_format(token: &str) -> bool {
     token.len() == TOKEN_HEX_LENGTH && token.chars().all(|c| c.is_ascii_hexdigit())

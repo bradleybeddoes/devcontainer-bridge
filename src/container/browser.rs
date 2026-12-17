@@ -6,10 +6,18 @@
 //!
 //! This powers the `dbr open <URL>` subcommand and the `dbr-open` hardlink
 //! used as `BROWSER=dbr-open` inside devcontainers.
+//!
+//! [`open_url_via_socket`] sends the same request through a host daemon's
+//! open socket instead, which is how a machine reached over SSH opens URLs on
+//! the desktop it was reached from.
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use thiserror::Error;
+use tokio::io::BufReader;
+use tokio::net::UnixStream;
 use tracing::info;
 
 use crate::config::Config;
@@ -55,7 +63,26 @@ pub enum BrowserError {
     /// Failed to resolve the host daemon address.
     #[error("could not resolve host address: {0}")]
     HostResolution(String),
+
+    /// No host daemon answered through the open socket.
+    #[error(
+        "no host daemon answered through {}: {source}. Is the socket forwarded and the daemon running?",
+        path.display()
+    )]
+    OpenSocket {
+        /// The socket path we attempted to use.
+        path: PathBuf,
+        /// The underlying connection or protocol error.
+        source: ControlError,
+    },
 }
+
+/// How long to wait for an answer through an open socket.
+///
+/// A socket forwarded over SSH can outlive its connection and then accepts
+/// without ever answering. Longer than the host's own browser timeout, so a
+/// slow browser is reported by the host rather than cut off here.
+const OPEN_SOCKET_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Open a URL in the host browser by sending it to the host daemon.
 ///
@@ -96,8 +123,49 @@ pub async fn open_url(url: &str, control_port: u16, auth_token: &str) -> Result<
     .await
     .map_err(BrowserError::Send)?;
 
-    let response = conn.recv().await.map_err(BrowserError::Recv)?;
+    check_ack(url, conn.recv().await.map_err(BrowserError::Recv)?)
+}
 
+/// Open a URL in the host browser through a host daemon's open socket.
+///
+/// The socket's file permissions authenticate the request, so no token is
+/// sent. `socket` is either the daemon's own socket or one forwarded to it.
+///
+/// # Errors
+///
+/// Returns [`BrowserError`] if the URL is invalid, no daemon answers through
+/// the socket within the timeout, or the host daemon fails to open the URL.
+pub async fn open_url_via_socket(url: &str, socket: &Path) -> Result<(), BrowserError> {
+    protocol::validate_open_url(url)?;
+
+    let exchange = async {
+        let stream = UnixStream::connect(socket).await?;
+        let (read_half, mut write_half) = stream.into_split();
+        let request = Message::OpenUrl {
+            url: url.to_owned(),
+            auth_token: String::new(),
+        };
+        control::write_message(&mut write_half, &request).await?;
+        control::read_message(&mut BufReader::new(read_half)).await
+    };
+    let response = tokio::time::timeout(OPEN_SOCKET_TIMEOUT, exchange)
+        .await
+        .unwrap_or_else(|_| {
+            Err(ControlError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for an answer",
+            )))
+        })
+        .map_err(|source| BrowserError::OpenSocket {
+            path: socket.to_path_buf(),
+            source,
+        })?;
+
+    check_ack(url, response)
+}
+
+/// Turn the host daemon's answer to an `OpenUrl` into a result.
+fn check_ack(url: &str, response: Message) -> Result<(), BrowserError> {
     match response {
         Message::OpenUrlAck { success: true } => {
             info!(url, "URL opened successfully on host");
@@ -120,6 +188,16 @@ mod tests {
 
         let result = open_url("", 19285, "").await;
         assert!(matches!(result, Err(BrowserError::Validation(_))));
+    }
+
+    #[tokio::test]
+    async fn open_url_via_socket_reports_a_missing_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = open_url_via_socket("https://example.com", &dir.path().join("absent")).await;
+        assert!(
+            matches!(result, Err(BrowserError::OpenSocket { .. })),
+            "expected OpenSocket error, got {result:?}"
+        );
     }
 
     #[tokio::test]

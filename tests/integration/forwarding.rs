@@ -1489,6 +1489,157 @@ async fn test_one_shot_unforward_requires_token() {
 }
 
 // ---------------------------------------------------------------------------
+// Open socket: token-free OpenUrl for the owning user, and nothing else
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod open_socket_tests {
+    use super::*;
+    use dbr::container::browser::{open_url_via_socket, BrowserError};
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::path::Path;
+    use tokio::io::BufReader;
+    use tokio::net::UnixStream;
+
+    const URL: &str = "https://example.com";
+
+    fn token() -> String {
+        "a".repeat(64)
+    }
+
+    /// Start an authenticated host daemon with an open socket at `socket`.
+    /// Its URL opens succeed or fail according to `browser_cmd`.
+    async fn start_host(
+        socket: &Path,
+        browser_cmd: &str,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let control_port = find_free_port().await;
+        let data_port = find_free_port().await;
+        let config = HostConfig {
+            exit_on_idle: false,
+            browser_cmd: Some(browser_cmd.to_string()),
+            open_socket: Some(socket.to_path_buf()),
+            ..host_config_with_auth(control_port, data_port, &token())
+        };
+        let host_handle = tokio::spawn(async move {
+            let _ = dbr::host::run(config).await;
+        });
+        let control_addr: SocketAddr = ([127, 0, 0, 1], control_port).into();
+        wait_port_open(control_port, Duration::from_secs(5)).await;
+
+        // The daemon answers a ping only once it is past binding its sockets.
+        let mut conn = control::connect(control_addr).await.unwrap();
+        conn.send(&Message::Ping).await.unwrap();
+        assert_eq!(conn.recv().await.unwrap(), Message::Pong);
+
+        (control_addr, host_handle)
+    }
+
+    #[tokio::test]
+    async fn test_open_socket_opens_urls_without_a_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("open.sock");
+        let (_, host_handle) = start_host(&socket, "/usr/bin/true").await;
+
+        let meta = std::fs::symlink_metadata(&socket).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        open_url_via_socket(URL, &socket).await.unwrap();
+
+        host_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_open_socket_serves_nothing_but_open_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("open.sock");
+        let (_, host_handle) = start_host(&socket, "/usr/bin/true").await;
+
+        // Requests the control port would honor with this token get no answer here.
+        for request in [
+            Message::ListRequest {
+                auth_token: token(),
+            },
+            Message::Shutdown {
+                auth_token: token(),
+            },
+            Message::Register {
+                container_id: "via-open-socket".to_string(),
+                hostname: "test-host".to_string(),
+                auth_token: token(),
+            },
+        ] {
+            let stream = UnixStream::connect(&socket).await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            control::write_message(&mut write_half, &request)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    control::read_message(&mut BufReader::new(read_half)).await,
+                    Err(ControlError::ConnectionClosed)
+                ),
+                "{request:?} must not be served on the open socket"
+            );
+        }
+
+        // The Shutdown above was ignored: the daemon still answers.
+        open_url_via_socket(URL, &socket).await.unwrap();
+
+        host_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_open_socket_replaces_a_stale_file_and_is_removed_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("open.sock");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        assert!(
+            socket.exists(),
+            "the dropped listener leaves its file behind"
+        );
+
+        let (control_addr, host_handle) = start_host(&socket, "/usr/bin/true").await;
+        open_url_via_socket(URL, &socket).await.unwrap();
+
+        let mut conn = control::connect(control_addr).await.unwrap();
+        conn.send(&Message::Shutdown {
+            auth_token: token(),
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), host_handle)
+            .await
+            .expect("host daemon should stop after Shutdown")
+            .unwrap();
+        assert!(!socket.exists(), "shutdown must remove the socket file");
+    }
+
+    #[tokio::test]
+    async fn test_open_socket_is_not_taken_from_a_running_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("open.sock");
+        let (_, first) = start_host(&socket, "/usr/bin/true").await;
+        // Had the second daemon taken the socket, its failing browser would answer.
+        let (_, second) = start_host(&socket, "/usr/bin/false").await;
+
+        open_url_via_socket(URL, &socket).await.unwrap();
+
+        second.abort();
+        let _ = second.await;
+        open_url_via_socket(URL, &socket).await.unwrap();
+
+        first.abort();
+        let _ = first.await;
+        assert!(matches!(
+            open_url_via_socket(URL, &socket).await,
+            Err(BrowserError::OpenSocket { .. })
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Socket scanner integration tests (Unix only)
 // ---------------------------------------------------------------------------
 

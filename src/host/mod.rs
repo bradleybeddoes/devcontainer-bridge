@@ -10,6 +10,7 @@ pub mod browser;
 mod clipboard;
 pub mod ensure;
 pub mod listener;
+mod open_socket;
 pub mod proxy;
 #[cfg(unix)]
 pub mod socket_scanner;
@@ -459,6 +460,9 @@ pub struct HostConfig {
     pub allow_clipboard: bool,
     /// Socket forwarding configuration.
     pub socket_forwarding: SocketForwardingConfig,
+    /// Path of the owner-only Unix socket that accepts `OpenUrl` without a
+    /// token. `None` disables it.
+    pub open_socket: Option<std::path::PathBuf>,
 }
 
 impl Default for HostConfig {
@@ -474,6 +478,7 @@ impl Default for HostConfig {
             auth_token: None,
             allow_clipboard: false,
             socket_forwarding: SocketForwardingConfig::default(),
+            open_socket: None,
         }
     }
 }
@@ -595,6 +600,11 @@ pub async fn run(config: HostConfig) -> Result<(), HostError> {
         "data listener bound"
     );
 
+    let open_socket = match config.open_socket.as_deref() {
+        Some(path) => open_socket::OpenSocket::bind(path).await,
+        None => None,
+    };
+
     // Channel for client connections from all port listeners
     let (client_tx, mut client_rx) = mpsc::channel::<ClientConnection>(256);
 
@@ -696,6 +706,23 @@ pub async fn run(config: HostConfig) -> Result<(), HostError> {
                     }
                     Err(e) => {
                         error!(error = %e, "failed to accept data connection");
+                    }
+                }
+            }
+
+            // Accept URL-open requests on the owner-only socket
+            result = open_socket::accept(open_socket.as_ref()) => {
+                match result {
+                    Ok(stream) => {
+                        let ctx = Arc::clone(&ctx);
+                        tokio::spawn(async move {
+                            if let Err(e) = open_socket::serve(stream, &ctx).await {
+                                warn!(error = %e, "open socket connection error");
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        error!(error = %e, "failed to accept open socket connection");
                     }
                 }
             }

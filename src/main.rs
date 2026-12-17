@@ -91,6 +91,7 @@ fn main() -> ExitCode {
             auth_token,
             auth_token_file,
             no_auth,
+            open_socket,
             allow_clipboard,
             no_clipboard,
             socket_watch_paths,
@@ -176,6 +177,7 @@ fn main() -> ExitCode {
                 auth_token: resolved_auth_token,
                 allow_clipboard,
                 socket_forwarding,
+                open_socket: open_socket.or_else(|| dbr::auth::open_socket_path().ok()),
                 ..HostConfig::default()
             };
 
@@ -357,13 +359,16 @@ fn main() -> ExitCode {
         Command::Open {
             url,
             control_port,
+            open_socket,
             auth_token,
             auth_token_file,
-        } => {
-            init_tracing("warn", "text", None);
-            let token = resolve_cli_auth_token(&auth_token, &auth_token_file);
-            run_async(browser::open_url(&url, control_port, &token))
-        }
+        } => run_open(
+            &url,
+            control_port,
+            open_socket,
+            &auth_token,
+            &auth_token_file,
+        ),
 
         Command::Status {
             control_port,
@@ -848,11 +853,33 @@ fn run_dbr_open() -> ExitCode {
         }
     };
 
-    init_tracing("warn", "text", None);
+    // dbr-open hardlink mode: everything comes from env/files (no CLI flags available)
     let config = Config::from_env().unwrap_or_default();
-    // dbr-open hardlink mode: resolve token from env/files (no CLI flags available)
-    let token = resolve_cli_auth_token(&None, &None);
-    run_async(browser::open_url(&url, config.control_port, &token))
+    run_open(&url, config.control_port, None, &None, &None)
+}
+
+/// Open `url` on the host: through an open socket when one is named by
+/// `--open-socket` or `DCBRIDGE_OPEN_SOCKET`, otherwise over the control port.
+fn run_open(
+    url: &str,
+    control_port: u16,
+    open_socket: Option<std::path::PathBuf>,
+    auth_token: &Option<String>,
+    auth_token_file: &Option<String>,
+) -> ExitCode {
+    init_tracing("warn", "text", None);
+    let open_socket = open_socket.or_else(|| {
+        std::env::var_os("DCBRIDGE_OPEN_SOCKET")
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    });
+    match open_socket {
+        Some(socket) => run_async(browser::open_url_via_socket(url, &socket)),
+        None => {
+            let token = resolve_cli_auth_token(auth_token, auth_token_file);
+            run_async(browser::open_url(url, control_port, &token))
+        }
+    }
 }
 
 /// Initialize the tracing subscriber with the given log level, format, and optional file.
