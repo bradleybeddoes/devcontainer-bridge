@@ -4,6 +4,20 @@ Notable changes to `devcontainer-bridge` are documented here.
 
 ## [Unreleased]
 
+### Security
+
+- **Breaking:** one-shot `OpenUrl`, `ListRequest`, and `Unforward` requests on the control port now require the auth token. They were previously served to any client that could reach the port, which binds to all interfaces when Docker is detected, and the CLI accepted `--auth-token` for them without sending it. `Ping` remains open for health checks. A host and a client on different sides of this release cannot serve each other's `dbr open`, `dbr status`, or `dbr unforward`, so upgrade the host binary and the devcontainer binary together. Port forwarding is unaffected by the mismatch.
+- Tokens are compared in constant time.
+
+### Added
+
+- The host daemon listens on an owner-only Unix socket, `~/.config/dbr/open.sock` (`--open-socket` to move it), that serves `OpenUrl` and nothing else without a token.
+- `dbr open --open-socket <PATH>` and `DCBRIDGE_OPEN_SOCKET` send a URL through that socket. Forwarded with `ssh -R`, it lets a machine reached over SSH open URLs in the desktop browser without holding the token. See [docs/remote-hosts.md](docs/remote-hosts.md).
+
+### Changed
+
+- `dbr open`, `dbr status`, `dbr forward`, `dbr unforward`, and `dbr stop` now look for the token at `/run/secrets/dbr-auth-token` before the default file, as the container daemon does. `dbr-open` runs as the invoking user, who must be able to read the token.
+
 ## [0.5.1] - 2026-09-20
 
 ### Fixed

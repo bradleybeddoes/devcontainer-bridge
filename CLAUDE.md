@@ -89,6 +89,7 @@ src/
 
   host/
     mod.rs              Host daemon main loop: control listener, data listener, container state management, Forward/Unforward/OpenUrl/SocketForward/SocketUnforward/SocketConnectRequest handling, heartbeat/keepalive (30s Ping, disconnect when unanswered count exceeds 3), connection draining, multi-container port conflict resolution, exit-on-idle, auth token validation
+    open_socket.rs      Owner-only Unix socket (~/.config/dbr/open.sock, 0600) that serves OpenUrl and nothing else without a token; stale-file replacement, removal on drop
     listener.rs         Per-port TCP listener: binds [::1] with 127.0.0.1 fallback, accepts client connections, shutdown via watch channel
     proxy.rs            PendingConnections map (conn_id -> oneshot<TcpStream>), register/resolve/cancel pending, bridge_connection with 10s timeout, bidirectional copy
     browser.rs          BrowserOpener: URL validation, localhost port rewriting (container port -> host port), rate limiting (5/sec), open via `open` (macOS) / `xdg-open` (Linux)
@@ -129,11 +130,12 @@ tests/
 
 | Flag | Applies to | Description |
 |------|-----------|-------------|
-| `--no-auth` | `host-daemon` | Disable token authentication (accept any Register) |
+| `--no-auth` | `host-daemon` | Disable token authentication (accept every request) |
+| `--open-socket <PATH>` | `host-daemon`, `open` | Daemon: where to bind the open socket. `open`: send through it instead of the control port (also `DCBRIDGE_OPEN_SOCKET`) |
 | `--auth-token <TOKEN>` | `container-daemon`, `open`, `status`, `forward`, `unforward` | Provide auth token directly |
 | `--auth-token-file <PATH>` | `container-daemon`, `open`, `status`, `forward`, `unforward` | Read auth token from file |
 
-Token resolution order: `--auth-token` flag > `--auth-token-file` flag > `DCBRIDGE_AUTH_TOKEN` env var > `DCBRIDGE_AUTH_TOKEN_FILE` env var > default file (`~/.config/dbr/auth-token`). The container daemon also checks `/run/secrets/dbr-auth-token` before the default file.
+Token resolution order: `--auth-token` flag > `--auth-token-file` flag > `DCBRIDGE_AUTH_TOKEN` env var > `DCBRIDGE_AUTH_TOKEN_FILE` env var > default file (`~/.config/dbr/auth-token`). The container daemon and the CLI commands also check `/run/secrets/dbr-auth-token` before the default file.
 
 ### Socket forwarding TOML section
 
@@ -288,7 +290,7 @@ These MUST be maintained in all changes:
 7. **No command injection** — URLs passed as arguments to `open`/`xdg-open` via `Command::new().arg()`, never via shell interpolation.
 8. **No `unsafe` blocks** — no exceptions.
 9. **Resource limits** — Max 64 containers (`MAX_CONTAINERS`), max 128 forwards per container (`MAX_FORWARDS_PER_CONTAINER`), max 1024 pending connections (`MAX_PENDING`).
-10. **Token authentication** — Random 64-char hex token required on Register (configurable via `--no-auth`). Token stored at `~/.config/dbr/auth-token` with 0600 perms. Container daemon resolves token via `--auth-token` flag, `DCBRIDGE_AUTH_TOKEN` env var, or `--auth-token-file` path.
+10. **Token authentication** — Random 64-char hex token required on Register, Shutdown, and one-shot ListRequest/Unforward/OpenUrl (configurable via `--no-auth`), compared in constant time via `DaemonContext::authorizes`. `Ping` is the only unauthenticated control request. The open socket authenticates by file permissions (0600) instead and must serve nothing but `OpenUrl`. Token stored at `~/.config/dbr/auth-token` with 0600 perms. Container daemon resolves token via `--auth-token` flag, `DCBRIDGE_AUTH_TOKEN` env var, or `--auth-token-file` path.
 11. **Socket path allowlist** — Only sockets matching configured `watch_paths` globs are forwarded. Default empty (no sockets forwarded unless explicitly configured).
 12. **No symlink following in scanner** — Socket scanner uses `lstat` (`symlink_metadata`), never follows symlinks.
 13. **Socket path length limit** — 108 characters maximum (Unix `sun_path` limit).
@@ -408,4 +410,4 @@ Releases involve two artifacts: the **dbr binary** (GitHub Releases) and the **d
 gh release upload vX.Y.Z scripts/install.sh
 ```
 
-Documentation update written by Codex; exact model unavailable.
+Documentation update written by Codex; exact model unavailable. One-shot authentication and open socket notes written by Claude (claude-fable-5-2).

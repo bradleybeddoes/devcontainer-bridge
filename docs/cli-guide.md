@@ -83,8 +83,8 @@ manual launch is needed on either `devcontainer up` or `docker compose restart`.
 
 ## Authentication
 
-The control channel uses a shared-secret token to prevent unauthorized
-container registrations.
+The control channel uses a shared-secret token. Container registration and
+the CLI's `open`, `status`, `unforward`, and `stop` requests all carry it.
 
 ### How it works
 
@@ -92,7 +92,13 @@ container registrations.
    token on first run, stored at `~/.config/dbr/auth-token` (mode 0600).
 2. The container daemon reads the token from the same path (via the
    devcontainer feature's shared home directory) or from `DCBRIDGE_AUTH_TOKEN`.
-3. On `Register`, the host validates the token. Mismatches are rejected.
+3. The host validates the token on every request except a health-check
+   ping. Mismatches are rejected.
+
+Since v0.6.0 this includes `dbr open`, `dbr status`, and `dbr unforward`. A
+v0.6.0 host does not serve those commands from an older client, and an older
+host does not understand them from a v0.6.0 client, so upgrade the host and
+the devcontainer binary together.
 
 ### Token resolution
 
@@ -104,8 +110,13 @@ Both daemons resolve the token in this order:
 4. `DCBRIDGE_AUTH_TOKEN_FILE` environment variable
 5. Default file: `~/.config/dbr/auth-token`
 
-The container daemon also checks `/run/secrets/dbr-auth-token` before the
-default file when no explicit source is configured.
+The container daemon and the CLI commands also check
+`/run/secrets/dbr-auth-token` before the default file when no explicit source
+is configured.
+
+`dbr-open` runs as the user who invokes it, so that user must be able to read
+the token. If it is mounted `0600` for a different user, pass it with
+`DCBRIDGE_AUTH_TOKEN` instead.
 
 ### Without the devcontainer feature
 
@@ -197,8 +208,8 @@ The `dbr-open` hardlink is created automatically by the devcontainer feature at
 
 1. A tool inside the container (e.g., `npm start`, `python -m webbrowser`)
    invokes `$BROWSER <url>`, which calls `dbr-open`.
-2. `dbr-open` sends an `OpenUrl` message to the host daemon over the control
-   channel.
+2. `dbr-open` sends an `OpenUrl` message, carrying the auth token, to the
+   host daemon over the control channel.
 3. The host daemon calls `open` (macOS) or `xdg-open` (Linux) on the host.
 4. If the URL contains a `localhost` port that has been remapped (e.g.,
    container port 3000 forwarded to host port 3001), the URL is automatically
@@ -270,6 +281,13 @@ dbr status --control-port 19300
 
 ---
 
+### From a remote host over SSH
+
+On a machine you reach over SSH there is no container and no host daemon with
+a browser. `dbr open --open-socket <PATH>` (or `DCBRIDGE_OPEN_SOCKET`) sends the
+URL through a socket forwarded to your desktop's host daemon instead, with no
+token. See [remote-hosts.md](remote-hosts.md).
+
 ## Manual Port Forwarding
 
 While automatic detection covers most cases, you can manually forward or
@@ -282,6 +300,9 @@ dbr forward 5432
 # Remove a forward
 dbr unforward 5432
 ```
+
+`dbr unforward` has no acknowledgement. A host that rejects the token closes
+the connection and logs `unforward rejected`; check `dbr status` to confirm.
 
 ---
 
@@ -306,6 +327,7 @@ is detected, or loopback otherwise; forwarded service ports bind to loopback.
 | `--auth-token` | -- | Authentication token |
 | `--auth-token-file` | -- | Path to file containing auth token |
 | `--no-auth` | false | Disable token authentication |
+| `--open-socket` | `~/.config/dbr/open.sock` | Owner-only Unix socket that accepts URL opens without a token |
 | `--allow-clipboard` | false | Allow authenticated clipboard image reads for this run |
 | `--no-clipboard` | false | Disable clipboard reads for this run |
 | `--socket-watch-paths` | -- | Comma-separated glob patterns for Unix sockets |
@@ -425,6 +447,7 @@ Open a URL in the host browser. Only `http://` and `https://` URLs are accepted.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--control-port` | 19285 | Host daemon control port |
+| `--open-socket` | `DCBRIDGE_OPEN_SOCKET` | Send through a host daemon's open socket instead of the control port; no token needed |
 | `--auth-token` | -- | Authentication token |
 | `--auth-token-file` | -- | Path to file containing auth token |
 
@@ -622,4 +645,4 @@ Use JSON format for structured log analysis:
 dbr host-daemon --log-format json --log-file ~/.config/dbr/daemon.log
 ```
 
-Documentation update written by Codex; exact model unavailable.
+Documentation update written by Codex; exact model unavailable. One-shot authentication and open socket additions written by Claude (claude-fable-5-2).

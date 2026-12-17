@@ -149,6 +149,10 @@ Save host clipboard PNG or JPEG images inside the container with `dbr paste`, in
 
 The command prints one saved image path per line; `--tmux-target` can insert them into a specific container tmux pane without submitting input. It connects directly to the host data port, so the container daemon need not be running. Files remain until you remove them. `--format` selects `auto`, `png`, or `jpeg`, and `--output-dir` chooses the destination. Clipboard image transfer was added in **v0.4.0**; copying PNG/JPEG files directly from macOS Finder is supported in **v0.4.1**, and copying several at once is supported in **v0.5.0**. See the [clipboard guide](docs/clipboard.md) for installation, limits, a tmux shortcut, and privacy details.
 
+## Remote Hosts over SSH
+
+Since **v0.6.0**, a machine you are logged in to over SSH can open URLs in the browser on your desktop: forward the host daemon's open socket with `ssh -R` and point `dbr open` at it. The remote machine holds no token and can do nothing but open `http`/`https` URLs. See the [remote hosts guide](docs/remote-hosts.md).
+
 ## Reliability in v0.5.1
 
 The feature supervises the container daemon after unexpected exits, while a rejected token stops the retry loop. The container daemon avoids repeated process-name scans for already-forwarded ports, reducing idle CPU use. Host browser opens have a ten-second limit and no longer hold up forwarding for other containers. See the [v0.5.1 release notes](docs/release-notes.md) for upgrade details, including the feature version requirement.
@@ -175,6 +179,7 @@ dbr host-daemon [--bind-addr ADDR] [--no-docker-detect]
                 [--control-port PORT] [--data-port PORT]
                 [--browser-cmd COMMAND] [--allow-clipboard | --no-clipboard]
                 [--auth-token TOKEN] [--auth-token-file PATH] [--no-auth]
+                [--open-socket PATH]
                 [--socket-watch-paths GLOBS]
                 [--socket-container-path-prefix PATH]
                 [--socket-scan-interval-ms MS]
@@ -186,6 +191,8 @@ dbr host-daemon [--bind-addr ADDR] [--no-docker-detect]
 By default, the host daemon auto-detects whether to bind to `0.0.0.0` (Docker running) or `127.0.0.1` (no Docker). Use `--bind-addr` to set an explicit address, or `--no-docker-detect` to force loopback. Use `--browser-cmd` to override the default browser command (e.g., `/usr/bin/true` for headless testing). The daemon stays running after the last container disconnects; pass `--exit-on-idle` to exit instead.
 
 Authentication is enabled by default. A token is generated at `~/.config/dbr/auth-token` on first run. Pass `--no-auth` to disable.
+
+The daemon also listens on an owner-only Unix socket at `~/.config/dbr/open.sock` that accepts URL opens, and nothing else, without a token.
 
 Socket forwarding is configured via `--socket-watch-paths` (comma-separated glob patterns) or the `[socket_forwarding]` section in `~/.config/dbr/config.toml`. Pass `--no-socket-forwarding` to disable.
 
@@ -256,9 +263,11 @@ dbr unforward PORT [--control-port PORT] [--host ADDR]
 ### Open
 
 ```bash
-dbr open URL [--control-port PORT]
+dbr open URL [--control-port PORT] [--open-socket PATH]
              [--auth-token TOKEN] [--auth-token-file PATH]
 ```
+
+The token is required. `--open-socket` (or `DCBRIDGE_OPEN_SOCKET`) sends the request through a host daemon's open socket instead, with no token.
 
 ### Browser Integration
 
@@ -377,4 +386,4 @@ On Apple Silicon macOS, `cross` does not work reliably for `aarch64-unknown-linu
 
 See [LICENSE](LICENSE) for details.
 
-Clipboard additions written by Codex; exact model unavailable. Multi-image clipboard support written by Claude (claude-opus-5). Documentation update written by Codex; exact model unavailable.
+Clipboard additions written by Codex; exact model unavailable. Multi-image clipboard support written by Claude (claude-opus-5). Documentation update written by Codex; exact model unavailable. Remote hosts and open socket additions written by Claude (claude-fable-5-2).

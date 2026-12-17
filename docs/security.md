@@ -11,13 +11,15 @@ This document describes the threat model, security guarantees, and audit guidanc
 - **URL-based attacks.** Only `http://` and `https://` URLs are accepted. Schemes like `file://`, `javascript:`, and `ftp://` are rejected. URLs are length-capped and rate-limited.
 - **Resource exhaustion.** Control messages are capped at 64 KB. Per-container forward limits (128), total container limits (64), and rate limiting on URL opens (5/sec) prevent a runaway or malicious container from overwhelming the host.
 - **Protocol abuse.** Malformed JSON, oversized messages, and unexpected message types are handled gracefully without crashing.
+- **Unauthenticated control requests.** With authentication enabled, a client that can reach the control port cannot register, list or remove forwards, open URLs, or stop the daemon without the token. `Ping` is the only request answered without one.
 
 ### What is out of scope
 
 - **Malicious code on the host.** If an attacker has code execution on the host, they can already access anything on loopback. `dbr` does not make this worse.
 - **Container-to-container isolation.** Containers are isolated by Docker networking. `dbr` does not create cross-container communication paths.
 - **Encrypted transport.** Control and data channels use plaintext TCP and may bind to all host interfaces when Docker is detected. Keep those ports within a trusted network; a token does not prevent eavesdropping.
-- **Authentication bypass.** Token authentication protects container registration, shutdown, and opt-in clipboard reads. One-shot `ListRequest`, `Ping`, `Unforward`, and `OpenUrl` requests do not require a token; an untrusted client able to reach the control port could list or remove forwards or open validated URLs. Keep that port on a trusted network. Disabling registration authentication with `--no-auth` is intended only for local development and testing.
+- **Running without authentication.** `--no-auth` disables every token check, so any client able to reach the control port can register, list or remove forwards, open validated URLs, and stop the daemon. It is intended only for local development and testing.
+- **Processes running as the host user.** They can read the token file and connect to the open socket. This is the same boundary as malicious code on the host.
 
 ## Two-Tier Binding Model
 
@@ -85,15 +87,19 @@ On a typical developer workstation, the control and data ports accept only the `
 
 ## Token Authentication
 
-Container registration requires a shared-secret token. One-shot status,
-ping, unforward, and URL-open requests are accepted without registration or a
-token; see the trust boundary above.
+Every request on the control port that acts on the daemon requires a
+shared-secret token: container registration, shutdown, and the one-shot
+status (`ListRequest`), `Unforward`, and `OpenUrl` requests sent by the CLI.
+`Ping` needs no token, so `dbr ensure` can check health without one.
+
+One-shot requests have required the token since **v0.6.0**. Earlier hosts
+served them to any client that could reach the control port.
 
 ### Token lifecycle
 
 1. **Generation** — On first run, `dbr ensure` (or `dbr host-daemon`) generates a random 64-character hex token using the OS CSPRNG (`getrandom`).
 2. **Storage** — The token is written to `~/.config/dbr/auth-token` with file mode `0600` (owner read/write only).
-3. **Validation** — When a container sends `Register`, the host daemon compares the provided `auth_token` against its own token. Mismatches result in `RegisterAck{success: false}` and the connection is closed.
+3. **Validation** — The host daemon compares the `auth_token` carried by a request against its own token in constant time. A mismatch on `Register` results in `RegisterAck{success: false}`, on `OpenUrl` in `OpenUrlAck{success: false}`, and on `ListRequest`, `Unforward`, or `Shutdown` in the connection being closed without an answer.
 
 ### Token resolution chain
 
@@ -107,16 +113,22 @@ Both daemons and CLI commands resolve the token using the same precedence:
 | 4 | `DCBRIDGE_AUTH_TOKEN_FILE` environment variable |
 | 5 | Default file: `~/.config/dbr/auth-token` |
 
-The container daemon also checks `/run/secrets/dbr-auth-token` before the
-default file when no explicit source is configured.
+The container daemon and the CLI commands (`open`, `status`, `forward`,
+`unforward`, `stop`, `paste`) also check `/run/secrets/dbr-auth-token` before
+the default file when no explicit source is configured.
 
 ### Disabling authentication
 
-Pass `--no-auth` to `dbr host-daemon` or `dbr ensure` to accept any `Register` regardless of token. This is intended for local development and testing only.
+Pass `--no-auth` to `dbr host-daemon` or `dbr ensure` to accept every request regardless of token. This is intended for local development and testing only.
 
 ### Devcontainer feature integration
 
 The devcontainer feature's entrypoint starts the container daemon; the daemon reads the token. If the host token file is also available at the container's default path, no additional token configuration is needed. The feature itself does not mount or copy that file.
+
+`dbr open` and `dbr-open` send the token too, and they run as whichever user
+invokes them. That user must be able to read the token: a token file mounted
+`0600` and owned by a different user serves the container daemon but not a
+developer's shell. An environment variable reaches every process.
 
 For containers without a shared home directory, pass the token via environment variable:
 
@@ -126,6 +138,31 @@ For containers without a shared home directory, pass the token via environment v
   "DCBRIDGE_AUTH_TOKEN": "${localEnv:DCBRIDGE_AUTH_TOKEN}"
 }
 ```
+
+## Open Socket Security
+
+The host daemon listens on a Unix socket at `~/.config/dbr/open.sock`
+(`--open-socket` overrides the path). It exists so that URL opens can be
+authorized by file permissions instead of the token.
+
+- **Permissions are the authentication.** The socket is mode `0600` in the
+  `0700` config directory, so only the host user can connect. No token is
+  read from requests on it.
+- **Only `OpenUrl` is served.** Any other message, including `Register`,
+  `ListRequest`, and `Shutdown` carrying a valid token, closes the connection
+  without an answer. URL validation and the 5/sec rate limit apply as on the
+  control port.
+- **It is meant to be forwarded.** `ssh -R` can expose it on a machine the user
+  logs in to. That machine can then open `http`/`https` URLs in the host
+  browser and do nothing else; it never holds the token. Its root user can use
+  the forwarded socket. See [remote-hosts.md](remote-hosts.md).
+- **Lifecycle.** A socket file left by a daemon that did not exit cleanly is
+  replaced at startup; a socket another running daemon is serving is left
+  alone. The file is removed on shutdown. If the socket cannot be bound the
+  daemon logs a warning and runs without it.
+- **Custom paths.** The mode is set immediately after the bind, so a path
+  outside an owner-only directory is governed by the process umask for that
+  moment. Keep the socket in a directory only the host user can enter.
 
 ## Clipboard Read Security
 
@@ -348,4 +385,4 @@ python3 -c "import socket; s=socket.socket(); s.connect(('127.0.0.1',19285)); s.
 
 The daemon should handle this gracefully without crashing or allocating excessive memory.
 
-Documentation update written by Codex; exact model unavailable.
+Documentation update written by Codex; exact model unavailable. One-shot authentication and open socket sections written by Claude (claude-fable-5-2).

@@ -109,7 +109,7 @@ Acknowledges a `Forward` request, reporting the actual host port bound.
 
 #### Unforward
 
-**Direction:** Container to Host
+**Direction:** Container to Host, or CLI to Host
 
 Requests removal of a port forward. The host tears down the listener and drains active proxy connections (with a configurable timeout, default 5 seconds).
 
@@ -120,6 +120,7 @@ Requests removal of a port forward. The host tears down the listener and drains 
 | Field | Type | Description |
 |-------|------|-------------|
 | `port` | u16 | The container port to stop forwarding. |
+| `auth_token` | string | Required when sent by the CLI as the first message on a connection. Omitted on a registered container's connection. |
 
 #### ConnectRequest
 
@@ -155,17 +156,18 @@ Reports that the container could not fulfill a `ConnectRequest`.
 
 #### OpenUrl
 
-**Direction:** Container to Host
+**Direction:** Container to Host, or CLI to Host
 
-Asks the host to open a URL in the host's default browser.
+Asks the host to open a URL in the host's default browser. This is also the only message served on the host daemon's open socket, where no token is needed.
 
 ```json
-{"type":"OpenUrl","url":"http://localhost:8080/auth/callback"}
+{"type":"OpenUrl","url":"http://localhost:8080/auth/callback","auth_token":"<64 hex characters>"}
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `url` | string | The URL to open. Must use `http://` or `https://` scheme. Maximum 2048 characters. |
+| `auth_token` | string | Required when sent as the first message on a control connection. Omitted on a registered container's connection and on the open socket. |
 
 The host validates the URL, rewrites `localhost` ports if the container port is mapped to a different host port, then invokes `open` (macOS) or `xdg-open` (Linux). URL opens are rate-limited to 5 per second.
 
@@ -248,8 +250,12 @@ The data connection reuses the same `ConnectReady`/`ConnectFailed` handshake as 
 Requests a snapshot of all active forwards across all containers (used by `dbr status`).
 
 ```json
-{"type":"ListRequest"}
+{"type":"ListRequest","auth_token":"<64 hex characters>"}
 ```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `auth_token` | string | The host's token. Required unless the host runs with `--no-auth`. |
 
 #### ListResponse
 
@@ -738,4 +744,4 @@ The `ensure` subcommand guarantees the host daemon is running:
 5. Poll for readiness (connect + Ping/Pong) every 200ms, up to 5 seconds.
 6. If ready, exit 0. If timeout, exit with error.
 
-Documentation update written by Codex; exact model unavailable.
+Documentation update written by Codex; exact model unavailable. One-shot `auth_token` fields documented by Claude (claude-fable-5-2).

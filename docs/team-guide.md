@@ -83,9 +83,22 @@ configuration, not in any shared project file.
 
 ## Authentication Setup
 
-`dbr` uses a shared-secret token to authenticate container daemon registrations.
+`dbr` uses a shared-secret token to authenticate container daemon registrations
+and, since v0.6.0, the `dbr open`, `dbr status`, and `dbr unforward` commands.
 The token is generated automatically on first run and stored at
 `~/.config/dbr/auth-token`.
+
+### Upgrading to v0.6.0
+
+Upgrade each developer's host binary and the binary in the devcontainer
+together. Across the version boundary, port forwarding keeps working but
+`dbr-open` (and so `BROWSER=dbr-open`), `dbr status`, and `dbr unforward` fail
+until both sides match.
+
+`dbr-open` now needs the token, and it runs as the developer's container user
+rather than as the container daemon. Check that this user can read the token:
+an environment variable always works; a bind-mounted `0600` file works only if
+the container user owns it.
 
 ### When using the devcontainer feature
 
@@ -208,8 +221,8 @@ Docker Engine 20.10+. No additional Docker networking configuration is needed.
 
 Forwarded service ports bind to loopback. The control and data ports bind to
 `0.0.0.0` when Docker is detected so containers can reach the host. Container
-registration and opt-in clipboard reads require a token; some one-shot control
-requests do not. Keep these ports on a trusted network. See
+registration, CLI requests, and opt-in clipboard reads require a token; only a
+health-check ping does not. Keep these ports on a trusted network. See
 [security.md](security.md) for the threat model and limits.
 
 ### What happens if a developer removes the feature?
@@ -225,4 +238,4 @@ container, including minimal images like `alpine`, `debian-slim`, and
 `ubuntu`. The devcontainer feature provides both `amd64` and `arm64` binaries
 and selects the correct one automatically.
 
-Documentation update written by Codex; exact model unavailable.
+Documentation update written by Codex; exact model unavailable. v0.6.0 upgrade notes written by Claude (claude-fable-5-2).
