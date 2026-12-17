@@ -236,10 +236,17 @@ pub enum Message {
         host_port: u16,
     },
 
-    /// Container requests removal of a port forward.
+    /// Requests removal of a port forward.
+    ///
+    /// Sent by a registered container for its own forward, or as a one-shot
+    /// first message by `dbr unforward`.
     Unforward {
         /// The port to stop forwarding.
         port: u16,
+        /// Authentication token. Required on a one-shot request unless the
+        /// daemon runs with `--no-auth`; unused on a registered connection.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        auth_token: String,
     },
 
     /// Host asks the container to open a reverse data connection for a client.
@@ -266,10 +273,18 @@ pub enum Message {
         error: String,
     },
 
-    /// Container asks the host to open a URL in the host browser.
+    /// Asks the host to open a URL in the host browser.
+    ///
+    /// Sent by a registered container, or as a one-shot first message by
+    /// `dbr open`.
     OpenUrl {
         /// The URL to open (must be http:// or https://).
         url: String,
+        /// Authentication token. Required on a one-shot request over TCP
+        /// unless the daemon runs with `--no-auth`; unused on a registered
+        /// connection and on the open socket.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        auth_token: String,
     },
 
     /// Host acknowledges a URL open request.
@@ -285,7 +300,11 @@ pub enum Message {
     Pong,
 
     /// CLI requests a list of all active forwards.
-    ListRequest,
+    ListRequest {
+        /// Authentication token. Required unless the daemon runs with `--no-auth`.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        auth_token: String,
+    },
 
     /// Host responds with all active forwards.
     ListResponse {
@@ -491,10 +510,59 @@ mod tests {
 
     #[test]
     fn roundtrip_unforward() {
-        let msg = Message::Unforward { port: 8080 };
+        let msg = Message::Unforward {
+            port: 8080,
+            auth_token: String::new(),
+        };
         let json = serialize_message(&msg).unwrap();
         let decoded = deserialize_message(&json).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn one_shot_token_is_carried_only_when_set() {
+        // A registered container sends these without a token, and a host that
+        // predates the field rejects it as unknown, so empty must mean absent.
+        for (with_token, without_token, bare_json) in [
+            (
+                Message::Unforward {
+                    port: 8080,
+                    auth_token: "a".repeat(64),
+                },
+                Message::Unforward {
+                    port: 8080,
+                    auth_token: String::new(),
+                },
+                r#"{"type":"Unforward","port":8080}"#,
+            ),
+            (
+                Message::OpenUrl {
+                    url: "https://example.com".into(),
+                    auth_token: "a".repeat(64),
+                },
+                Message::OpenUrl {
+                    url: "https://example.com".into(),
+                    auth_token: String::new(),
+                },
+                r#"{"type":"OpenUrl","url":"https://example.com"}"#,
+            ),
+            (
+                Message::ListRequest {
+                    auth_token: "a".repeat(64),
+                },
+                Message::ListRequest {
+                    auth_token: String::new(),
+                },
+                r#"{"type":"ListRequest"}"#,
+            ),
+        ] {
+            let json = serialize_message(&with_token).unwrap();
+            assert!(json.contains(r#""auth_token""#), "{json}");
+            assert_eq!(deserialize_message(&json).unwrap(), with_token);
+
+            assert_eq!(serialize_message(&without_token).unwrap(), bare_json);
+            assert_eq!(deserialize_message(bare_json).unwrap(), without_token);
+        }
     }
 
     #[test]
@@ -533,6 +601,7 @@ mod tests {
     fn roundtrip_open_url() {
         let msg = Message::OpenUrl {
             url: "http://localhost:8080/auth/callback".into(),
+            auth_token: String::new(),
         };
         let json = serialize_message(&msg).unwrap();
         let decoded = deserialize_message(&json).unwrap();
@@ -558,7 +627,9 @@ mod tests {
 
     #[test]
     fn roundtrip_list_request() {
-        let msg = Message::ListRequest;
+        let msg = Message::ListRequest {
+            auth_token: String::new(),
+        };
         let json = serialize_message(&msg).unwrap();
         let decoded = deserialize_message(&json).unwrap();
         assert_eq!(msg, decoded);

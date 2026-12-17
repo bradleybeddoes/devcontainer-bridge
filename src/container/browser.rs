@@ -41,8 +41,11 @@ pub enum BrowserError {
     #[error("failed to receive response: {0}")]
     Recv(ControlError),
 
-    /// The host daemon reported that it could not open the URL.
-    #[error("host daemon failed to open URL")]
+    /// The host daemon reported that it did not open the URL.
+    #[error(
+        "host daemon did not open the URL: it rejected the auth token, hit its rate limit, \
+         or could not launch a browser (see the host daemon log)"
+    )]
     OpenFailed,
 
     /// Received an unexpected message type instead of OpenUrlAck.
@@ -65,16 +68,14 @@ pub enum BrowserError {
 ///
 /// * `url` — The URL to open (must be `http://` or `https://`, max 2048 chars).
 /// * `control_port` — The host daemon's control channel port.
-/// * `auth_token` — Authentication token for the control channel. Currently
-///   reserved for future use (OpenUrl does not require registration).
+/// * `auth_token` — Authentication token for the control channel. Empty when
+///   none is available (the host may be running with `--no-auth`).
 ///
 /// # Errors
 ///
 /// Returns [`BrowserError`] if the URL is invalid, the host daemon is
 /// unreachable, or the host daemon fails to open the URL.
 pub async fn open_url(url: &str, control_port: u16, auth_token: &str) -> Result<(), BrowserError> {
-    // OpenUrl is sent without registration; token reserved for future use.
-    let _ = auth_token;
     protocol::validate_open_url(url)?;
 
     let config = Config::from_env().map_err(|e| BrowserError::HostResolution(e.to_string()))?;
@@ -90,6 +91,7 @@ pub async fn open_url(url: &str, control_port: u16, auth_token: &str) -> Result<
 
     conn.send(&Message::OpenUrl {
         url: url.to_owned(),
+        auth_token: auth_token.to_owned(),
     })
     .await
     .map_err(BrowserError::Send)?;

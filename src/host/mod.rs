@@ -388,14 +388,38 @@ struct DaemonContext {
     browser: Arc<Mutex<BrowserOpener>>,
     /// Channel that port listeners use to deliver client connections.
     client_tx: mpsc::Sender<ClientConnection>,
-    /// Authentication token required from containers during registration.
+    /// Authentication token required on registration and one-shot requests.
     ///
-    /// When `Some(token)`, the `Register` message must carry a matching
-    /// `auth_token` field. When `None`, authentication is disabled
-    /// (no-auth mode) and any token value is accepted.
+    /// When `Some(token)`, those messages must carry a matching `auth_token`
+    /// field. When `None`, authentication is disabled (no-auth mode) and any
+    /// token value is accepted.
     auth_token: Option<String>,
     /// Opt-in clipboard reader with a single concurrent transfer.
     clipboard: clipboard::ClipboardService,
+}
+
+impl DaemonContext {
+    /// Whether a request carrying `token` may act on this daemon.
+    fn authorizes(&self, token: &str) -> bool {
+        self.auth_token
+            .as_deref()
+            .is_none_or(|expected| crate::auth::tokens_match(expected, token))
+    }
+
+    /// Open `url` in the host browser on behalf of `origin`.
+    async fn open_url(&self, url: &str, origin: &str) -> bool {
+        // Prepare under the lock, launch without it: the same lock guards
+        // forward handling, and a slow browser must not block it.
+        let prepared = self.browser.lock().await.prepare(url);
+        match prepared {
+            Ok((target, cmd)) => browser::launch(&target, cmd.as_deref()).await,
+            Err(e) => Err(e),
+        }
+        .inspect_err(|e| {
+            warn!(origin, url, error = %e, "failed to open URL");
+        })
+        .is_ok()
+    }
 }
 
 /// Configuration for the host daemon.
@@ -754,13 +778,10 @@ async fn handle_control_connection(
                 return Ok(());
             }
 
-            // Validate authentication token when auth is enabled
-            if let Some(ref expected) = ctx.auth_token {
-                if auth_token != *expected {
-                    warn!(%addr, "authentication failed: invalid token");
-                    conn.send(&Message::RegisterAck { success: false }).await?;
-                    return Ok(());
-                }
+            if !ctx.authorizes(&auth_token) {
+                warn!(%addr, "authentication failed: invalid token");
+                conn.send(&Message::RegisterAck { success: false }).await?;
+                return Ok(());
             }
 
             // Enforce container limit and atomically remove stale state if
@@ -902,7 +923,11 @@ async fn handle_control_connection(
                 Err(e) => Err(e),
             }
         }
-        Message::ListRequest => {
+        Message::ListRequest { auth_token } => {
+            if !ctx.authorizes(&auth_token) {
+                warn!(%addr, "list request rejected: invalid auth token");
+                return Ok(());
+            }
             let state = ctx.state.lock().await;
             let infos = state.collect_forward_info();
             let socket_fwd_infos = state.collect_socket_forward_info();
@@ -918,35 +943,31 @@ async fn handle_control_connection(
             conn.send(&Message::Pong).await?;
             Ok(())
         }
-        Message::Unforward { port } => {
+        Message::Unforward { port, auth_token } => {
             // One-shot Unforward from `dbr unforward` (no registration needed).
             // Searches all containers for the port.
+            if !ctx.authorizes(&auth_token) {
+                warn!(%addr, port, "unforward rejected: invalid auth token");
+                return Ok(());
+            }
             handle_unforward_global(port, &ctx.state, &ctx.browser).await;
             Ok(())
         }
-        Message::OpenUrl { url } => {
+        Message::OpenUrl { url, auth_token } => {
             // One-shot OpenUrl from `dbr open` (no registration needed).
-            // Prepare under the lock, launch without it: the same lock guards
-            // forward handling, and a slow browser must not block it.
-            let prepared = ctx.browser.lock().await.prepare(&url);
-            let success = match prepared {
-                Ok((target, cmd)) => browser::launch(&target, cmd.as_deref()).await,
-                Err(e) => Err(e),
-            }
-            .inspect_err(|e| {
-                warn!(%addr, url, error = %e, "failed to open URL");
-            })
-            .is_ok();
+            let success = if ctx.authorizes(&auth_token) {
+                ctx.open_url(&url, &addr.to_string()).await
+            } else {
+                warn!(%addr, "open URL rejected: invalid auth token");
+                false
+            };
             conn.send(&Message::OpenUrlAck { success }).await?;
             Ok(())
         }
         Message::Shutdown { auth_token } => {
-            // Validate auth token when auth is enabled
-            if let Some(ref expected) = ctx.auth_token {
-                if auth_token != *expected {
-                    warn!(%addr, "shutdown rejected: invalid auth token");
-                    return Ok(());
-                }
+            if !ctx.authorizes(&auth_token) {
+                warn!(%addr, "shutdown rejected: invalid auth token");
+                return Ok(());
             }
             info!("shutdown requested via control channel");
             let _ = shutdown_signal.send(()).await;
@@ -1110,7 +1131,7 @@ async fn dispatch_container_message(
             Ok(false)
         }
 
-        Message::Unforward { port } => {
+        Message::Unforward { port, .. } => {
             {
                 let s = ctx.state.lock().await;
                 if s.containers
@@ -1139,16 +1160,8 @@ async fn dispatch_container_message(
             Ok(false)
         }
 
-        Message::OpenUrl { url } => {
-            let prepared = ctx.browser.lock().await.prepare(&url);
-            let success = match prepared {
-                Ok((target, cmd)) => browser::launch(&target, cmd.as_deref()).await,
-                Err(e) => Err(e),
-            }
-            .inspect_err(|e| {
-                warn!(container_id, url, error = %e, "failed to open URL");
-            })
-            .is_ok();
+        Message::OpenUrl { url, .. } => {
+            let success = ctx.open_url(&url, container_id).await;
             conn.send(&Message::OpenUrlAck { success }).await?;
             Ok(false)
         }

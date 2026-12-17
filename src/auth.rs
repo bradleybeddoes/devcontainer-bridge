@@ -178,6 +178,20 @@ pub fn ensure_token(path: &Path) -> Result<String, AuthError> {
     }
 }
 
+/// Compares a presented token against the expected one in constant time.
+///
+/// The comparison time depends only on the token lengths, so a remote peer
+/// cannot recover the expected token one byte at a time.
+pub fn tokens_match(expected: &str, provided: &str) -> bool {
+    let (expected, provided) = (expected.as_bytes(), provided.as_bytes());
+    expected.len() == provided.len()
+        && expected
+            .iter()
+            .zip(provided)
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
 /// Resolves an auth token from multiple sources in priority order.
 ///
 /// Resolution chain:
@@ -297,6 +311,15 @@ fn set_dir_permissions(_path: &Path) -> Result<(), AuthError> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn tokens_match_only_when_identical() {
+        let token = "a".repeat(64);
+        assert!(tokens_match(&token, &token));
+        assert!(!tokens_match(&token, ""));
+        assert!(!tokens_match(&token, &"a".repeat(63)));
+        assert!(!tokens_match(&token, &format!("{}b", "a".repeat(63))));
+    }
 
     #[test]
     fn generate_token_produces_valid_format() {

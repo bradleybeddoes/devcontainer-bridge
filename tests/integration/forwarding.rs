@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use dbr::control::{self, ControlConnection};
+use dbr::control::{self, ControlConnection, ControlError};
 use dbr::host::proxy::{
     bridge_connection, new_pending_connections, register_pending, resolve_pending, DataStream,
 };
@@ -209,9 +209,12 @@ async fn test_register_forward_unforward_lifecycle() {
     );
 
     // Send Unforward
-    conn.send(&Message::Unforward { port: 19501 })
-        .await
-        .unwrap();
+    conn.send(&Message::Unforward {
+        port: 19501,
+        auth_token: String::new(),
+    })
+    .await
+    .unwrap();
 
     // Wait for the listener to shut down
     assert!(
@@ -377,7 +380,12 @@ async fn test_list_request_response() {
 
     // Open a separate CLI connection to send ListRequest
     let mut cli_conn = control::connect(control_addr).await.unwrap();
-    cli_conn.send(&Message::ListRequest).await.unwrap();
+    cli_conn
+        .send(&Message::ListRequest {
+            auth_token: String::new(),
+        })
+        .await
+        .unwrap();
 
     let response = cli_conn.recv().await.unwrap();
     match response {
@@ -493,7 +501,12 @@ async fn test_multi_container_port_conflict() {
 
     // Verify ListResponse shows both
     let mut cli_conn = control::connect(control_addr).await.unwrap();
-    cli_conn.send(&Message::ListRequest).await.unwrap();
+    cli_conn
+        .send(&Message::ListRequest {
+            auth_token: String::new(),
+        })
+        .await
+        .unwrap();
     let response = cli_conn.recv().await.unwrap();
     match response {
         Message::ListResponse { forwards, .. } => {
@@ -718,9 +731,12 @@ async fn test_multiple_forwards_same_container() {
 
     // Unforward the first two
     for port in &ports_to_forward[..2] {
-        conn.send(&Message::Unforward { port: *port })
-            .await
-            .unwrap();
+        conn.send(&Message::Unforward {
+            port: *port,
+            auth_token: String::new(),
+        })
+        .await
+        .unwrap();
     }
 
     // Ensure both Unforward messages have been processed by sending a
@@ -1330,6 +1346,149 @@ async fn test_shutdown_accepted_correct_token() {
 }
 
 // ---------------------------------------------------------------------------
+// One-shot requests carry the token when auth is enabled
+// ---------------------------------------------------------------------------
+
+/// Start a host daemon that requires `token` and reports every URL as opened.
+async fn start_authenticated_host(token: &str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let control_port = find_free_port().await;
+    let data_port = find_free_port().await;
+    let config = HostConfig {
+        exit_on_idle: false,
+        browser_cmd: Some("/usr/bin/true".to_string()),
+        ..host_config_with_auth(control_port, data_port, token)
+    };
+    let host_handle = tokio::spawn(async move {
+        let _ = dbr::host::run(config).await;
+    });
+    wait_port_open(control_port, Duration::from_secs(5)).await;
+    (([127, 0, 0, 1], control_port).into(), host_handle)
+}
+
+#[tokio::test]
+async fn test_one_shot_open_url_requires_token() {
+    let token = "a".repeat(64);
+    let (control_addr, host_handle) = start_authenticated_host(&token).await;
+
+    for (auth_token, expected) in [
+        (String::new(), false),
+        ("b".repeat(64), false),
+        (token.clone(), true),
+    ] {
+        let mut conn = control::connect(control_addr).await.unwrap();
+        conn.send(&Message::OpenUrl {
+            url: "https://example.com".to_string(),
+            auth_token,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            conn.recv().await.unwrap(),
+            Message::OpenUrlAck { success: expected }
+        );
+    }
+
+    host_handle.abort();
+}
+
+#[tokio::test]
+async fn test_one_shot_list_request_requires_token() {
+    let token = "a".repeat(64);
+    let (control_addr, host_handle) = start_authenticated_host(&token).await;
+
+    for auth_token in [String::new(), "b".repeat(64)] {
+        let mut conn = control::connect(control_addr).await.unwrap();
+        conn.send(&Message::ListRequest { auth_token })
+            .await
+            .unwrap();
+        assert!(
+            matches!(conn.recv().await, Err(ControlError::ConnectionClosed)),
+            "an unauthorized list request must get no answer"
+        );
+    }
+
+    let mut conn = control::connect(control_addr).await.unwrap();
+    conn.send(&Message::ListRequest { auth_token: token })
+        .await
+        .unwrap();
+    assert!(matches!(
+        conn.recv().await.unwrap(),
+        Message::ListResponse { .. }
+    ));
+
+    host_handle.abort();
+}
+
+#[tokio::test]
+async fn test_one_shot_unforward_requires_token() {
+    let token = "a".repeat(64);
+    let (control_addr, host_handle) = start_authenticated_host(&token).await;
+
+    let mut container = control::connect(control_addr).await.unwrap();
+    container
+        .send(&Message::Register {
+            container_id: "one-shot-unforward".to_string(),
+            hostname: "test-host".to_string(),
+            auth_token: token.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        container.recv().await.unwrap(),
+        Message::RegisterAck { success: true }
+    );
+    container
+        .send(&Message::Forward {
+            port: 19541,
+            protocol: Protocol::Tcp,
+            process_name: None,
+            pid: None,
+        })
+        .await
+        .unwrap();
+    let host_port = match recv_skip_pings(&mut container).await {
+        Message::ForwardAck {
+            success: true,
+            host_port,
+            ..
+        } => host_port,
+        other => panic!("expected ForwardAck, got {other:?}"),
+    };
+
+    let mut conn = control::connect(control_addr).await.unwrap();
+    conn.send(&Message::Unforward {
+        port: 19541,
+        auth_token: String::new(),
+    })
+    .await
+    .unwrap();
+    // The daemon closes the connection once it has decided, so reading to
+    // that point orders the check after the request was handled.
+    assert!(matches!(
+        conn.recv().await,
+        Err(ControlError::ConnectionClosed)
+    ));
+    assert!(
+        can_connect_port(host_port).await,
+        "an unauthorized unforward must leave the forward in place"
+    );
+
+    let mut conn = control::connect(control_addr).await.unwrap();
+    conn.send(&Message::Unforward {
+        port: 19541,
+        auth_token: token,
+    })
+    .await
+    .unwrap();
+    assert!(
+        wait_port_closed(host_port, Duration::from_secs(5)).await,
+        "an authorized unforward must remove the forward"
+    );
+
+    host_handle.abort();
+}
+
+// ---------------------------------------------------------------------------
 // Socket scanner integration tests (Unix only)
 // ---------------------------------------------------------------------------
 
@@ -1929,7 +2088,12 @@ mod socket_scanner_tests {
 
         // Now send a ListRequest from a separate CLI connection
         let mut cli_conn = control::connect(control_addr).await.unwrap();
-        cli_conn.send(&Message::ListRequest).await.unwrap();
+        cli_conn
+            .send(&Message::ListRequest {
+                auth_token: String::new(),
+            })
+            .await
+            .unwrap();
 
         let response = cli_conn.recv().await.unwrap();
         match response {

@@ -594,7 +594,10 @@ async fn run_session(
 
                 for port in removed {
                     info!(port, "listening port removed");
-                    let msg = Message::Unforward { port };
+                    let msg = Message::Unforward {
+                        port,
+                        auth_token: String::new(),
+                    };
                     if let Err(e) = conn.send(&msg).await {
                         warn!(port, error = %e, "failed to send Unforward");
                         send_err = Some(e);
@@ -695,7 +698,10 @@ async fn run_session(
             _ = shutdown.changed() => {
                 // Send Unforward for all active ports before shutting down
                 for &port in forwarded.keys() {
-                    let msg = Message::Unforward { port };
+                    let msg = Message::Unforward {
+                        port,
+                        auth_token: String::new(),
+                    };
                     if let Err(e) = conn.send(&msg).await {
                         debug!(port, error = %e, "failed to send Unforward during shutdown");
                     }

@@ -478,22 +478,24 @@ fn main() -> ExitCode {
     }
 }
 
-/// Resolve an auth token for CLI commands (host-side).
+/// Resolve an auth token for CLI commands, on the host or in a container.
 ///
 /// Resolution chain: `--auth-token` flag > `--auth-token-file` flag >
 /// `DCBRIDGE_AUTH_TOKEN` env > `DCBRIDGE_AUTH_TOKEN_FILE` env >
-/// `~/.config/dbr/auth-token` default file.
+/// `/run/secrets/dbr-auth-token` > `~/.config/dbr/auth-token`.
 ///
 /// Returns an empty string if no token is found (allows connecting to
 /// `--no-auth` host daemons without requiring a token).
 fn resolve_cli_auth_token(auth_token: &Option<String>, auth_token_file: &Option<String>) -> String {
     let token_file = auth_token_file.as_ref().map(std::path::Path::new);
-    let default_path = match dbr::auth::token_file_path() {
-        Ok(p) => p,
-        Err(_) => return String::new(),
-    };
+    let container_path = std::path::Path::new(dbr::auth::DEFAULT_CONTAINER_TOKEN_PATH);
 
-    dbr::auth::resolve_token(auth_token.as_deref(), token_file, &default_path).unwrap_or_default()
+    match dbr::auth::resolve_token(auth_token.as_deref(), token_file, container_path) {
+        Err(dbr::auth::AuthError::NoTokenSource { .. }) => dbr::auth::token_file_path()
+            .and_then(|default_path| dbr::auth::resolve_token(None, None, &default_path)),
+        other => other,
+    }
+    .unwrap_or_default()
 }
 
 /// Resolve the host daemon address for CLI commands.
@@ -585,6 +587,19 @@ async fn register_cli_client(
     }
 }
 
+/// A host daemon answers a one-shot request it will not authorize by closing
+/// the connection, so say that rather than report a bare disconnect.
+fn rejected_if_closed(error: ControlError) -> CliError {
+    match error {
+        ControlError::ConnectionClosed => CliError::Connection(
+            "host daemon closed the connection without answering; \
+             it rejects requests that do not carry its auth token"
+                .to_string(),
+        ),
+        other => CliError::Control(other),
+    }
+}
+
 /// Connect to the host daemon and send a `ListRequest`, displaying the forward table.
 ///
 /// If `json` is true, outputs the response as JSON. Otherwise, displays a
@@ -599,13 +614,12 @@ async fn run_status(
         .await
         .map_err(CliError::Connection)?;
 
-    // Status uses ListRequest which doesn't require registration,
-    // but send auth token for future-proofing when auth is enforced
-    // on all connections.
-    let _ = auth_token; // reserved for future use
-    conn.send(&Message::ListRequest).await?;
+    conn.send(&Message::ListRequest {
+        auth_token: auth_token.to_string(),
+    })
+    .await?;
 
-    match conn.recv().await? {
+    match conn.recv().await.map_err(rejected_if_closed)? {
         Message::ListResponse {
             forwards,
             socket_forwards,
@@ -744,7 +758,12 @@ async fn run_forward(
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                let _ = conn.send(&Message::Unforward { port }).await;
+                let _ = conn
+                    .send(&Message::Unforward {
+                        port,
+                        auth_token: String::new(),
+                    })
+                    .await;
                 println!("Stopped forwarding port {port}.");
                 return Ok(());
             }
@@ -788,10 +807,11 @@ async fn run_unforward(
         .await
         .map_err(CliError::Connection)?;
 
-    // Unforward is a one-shot administrative command that doesn't
-    // require registration, but we include the token for future use.
-    let _ = auth_token; // reserved for future use
-    conn.send(&Message::Unforward { port }).await?;
+    conn.send(&Message::Unforward {
+        port,
+        auth_token: auth_token.to_string(),
+    })
+    .await?;
     println!("Unforward request sent for port {port}");
     Ok(())
 }
