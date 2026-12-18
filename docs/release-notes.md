@@ -34,10 +34,14 @@ The host daemon now listens on an owner-only Unix socket at
 permissions take the place of the token.
 
 Forward it with `ssh -R` and a headless server can open URLs in your desktop
-browser: `aws sso login`, OAuth flows, a tmux URL picker. The server never
-holds your token and cannot reach the rest of the control protocol. Point
-`dbr open` at the forwarded socket with `--open-socket` or
-`DCBRIDGE_OPEN_SOCKET`. See the [remote hosts guide](remote-hosts.md).
+browser: a link picked in tmux, or any command that opens pages through
+`BROWSER`. The server never holds your token and cannot reach the rest of the
+control protocol. Point `dbr open` at the forwarded socket with
+`--open-socket` or `DCBRIDGE_OPEN_SOCKET`.
+
+This opens the page and nothing more. A sign-in that finishes by redirecting
+the browser to a `localhost` port on the server needs that port forwarded too.
+See the [remote hosts guide](remote-hosts.md).
 
 # v0.5.1
 

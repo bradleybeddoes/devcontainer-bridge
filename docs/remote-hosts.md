@@ -1,8 +1,13 @@
 # Remote Hosts over SSH
 
 Open a URL from a machine you are logged in to over SSH in the browser on the
-desktop you logged in from. This covers `aws sso login`, OAuth flows and a
-tmux URL picker on a headless server, where there is no browser to launch.
+desktop you logged in from. This covers a tmux URL picker, and any command
+that opens pages through `BROWSER`, on a headless server where there is no
+browser to launch.
+
+It opens the page and nothing more. A sign-in that finishes by redirecting the
+browser to a `localhost` port needs that port forwarded as well: see
+[Limits](#limits).
 
 Requires `dbr` **v0.6.0** or later on both machines.
 
@@ -107,6 +112,12 @@ forwarded socket with mode `0600` by default (`StreamLocalBindMask 0177`).
 - **`localhost` URLs open against the desktop's `localhost`.** If the service
   listens on the remote machine, forward its port as well (`ssh -L`). The host
   daemon's port rewriting applies to container forwards only.
+- **Sign-ins that redirect to `localhost` do not complete on their own.** Many
+  command-line OAuth clients listen on a `localhost` port on the remote machine
+  and wait for the browser to be redirected there. The desktop browser follows
+  that redirect to the desktop's own `localhost`, so the client never hears
+  back unless the port is forwarded (`ssh -L`). A flow that only needs a page
+  opened, such as a device-code sign-in, has no such redirect.
 - **Containers on the remote machine are not covered.** Their `dbr open` goes to
   the remote machine's own host daemon, which has no browser.
 - **A dead forward takes 15 seconds to report.** A socket whose SSH connection
